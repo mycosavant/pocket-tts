@@ -322,8 +322,10 @@ fn run(options: Options) -> Result<(), String> {
                         .map_err(|e| format!("{out_name}: {e}"))?;
                 }
             }
-            if let Some(player) = player.as_mut() {
-                player.push_silence(chunk.pause_after_seconds, sample_rate);
+            if let Some(player) = player.as_mut()
+                && !player.push_silence(chunk.pause_after_seconds, sample_rate)
+            {
+                return Err("audio output stopped".to_string());
             }
         }
         if options.stats {
@@ -334,7 +336,7 @@ fn run(options: Options) -> Result<(), String> {
         writer.finalize().map_err(|e| format!("{out_name}: {e}"))?;
     }
     if let Some(player) = player {
-        player.finish();
+        player.finish()?;
     }
     Ok(())
 }

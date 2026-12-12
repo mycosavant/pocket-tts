@@ -6,11 +6,19 @@
 //! there is safe because the engine loop is ours, not a callback that cannot
 //! suspend (the Android reader's reason for a semaphore does not apply).
 //! A closed receiver tells the producer to stop.
+//!
+//! A device that stops taking audio ends the read. cpal keeps calling the
+//! error callback while an ALSA device reports POLLERR, and the data callback
+//! stops; the old player printed every error and waited forever, which wrote
+//! 4 GB of identical lines to the caller's log in under a minute
+//! (2026-12-12). Now repeated errors are printed once with a count, and
+//! `push` and `finish` give up when the data callback has not run for
+//! `STALL_MS`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -19,10 +27,88 @@ use cpal::{FromSample, SizedSample};
 /// of audio composed ahead of the listener.
 const QUEUE_PIECES: usize = 4;
 
+/// How long the device may go without asking for samples before the read is
+/// abandoned. A playing stream's data callback runs every few milliseconds.
+const STALL_MS: u64 = 2_000;
+
+/// When the device last asked for samples, as milliseconds since the stream
+/// opened. Written by the data callback, read by the producer.
+pub struct Health {
+    opened: Instant,
+    last_ok_ms: AtomicU64,
+}
+
+impl Health {
+    fn new() -> Self {
+        Self {
+            opened: Instant::now(),
+            last_ok_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.opened.elapsed().as_millis() as u64
+    }
+
+    fn mark_ok(&self) {
+        self.last_ok_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn stalled(&self) -> bool {
+        stalled_at(self.last_ok_ms.load(Ordering::Acquire), self.now_ms())
+    }
+}
+
+fn stalled_at(last_ok_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ok_ms) > STALL_MS
+}
+
+/// Collapses runs of the same stream error into one line and a count.
+#[derive(Default)]
+pub struct ErrorLog {
+    last: Option<String>,
+    repeats: u64,
+}
+
+impl ErrorLog {
+    /// The lines to print for this error, if any.
+    pub fn record(&mut self, message: String) -> Vec<String> {
+        if self.last.as_deref() == Some(message.as_str()) {
+            self.repeats += 1;
+            return Vec::new();
+        }
+        let mut lines = self.flush();
+        lines.push(format!("pocket-speak: audio stream error: {message}"));
+        self.last = Some(message);
+        lines
+    }
+
+    fn flush(&mut self) -> Vec<String> {
+        let repeats = std::mem::take(&mut self.repeats);
+        if repeats == 0 {
+            return Vec::new();
+        }
+        vec![format!(
+            "pocket-speak: (the last error repeated {repeats} more times)"
+        )]
+    }
+}
+
+impl Drop for ErrorLog {
+    fn drop(&mut self) {
+        for line in self.flush() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+const STALLED: &str = "audio output stopped: the device took no audio for 2 s";
+
 pub struct Player {
     sender: Option<SyncSender<Vec<f32>>>,
     resampler: Resampler,
     done: Arc<AtomicBool>,
+    health: Arc<Health>,
     stream: cpal::Stream,
 }
 
@@ -41,19 +127,13 @@ impl Player {
         let config: cpal::StreamConfig = supported.into();
         let (sender, receiver) = sync_channel(QUEUE_PIECES);
         let done = Arc::new(AtomicBool::new(false));
+        let health = Arc::new(Health::new());
+        let (d, h) = (done.clone(), health.clone());
         let stream = match format {
-            cpal::SampleFormat::F32 => {
-                build::<f32>(&device, &config, channels, receiver, done.clone())
-            }
-            cpal::SampleFormat::I16 => {
-                build::<i16>(&device, &config, channels, receiver, done.clone())
-            }
-            cpal::SampleFormat::U16 => {
-                build::<u16>(&device, &config, channels, receiver, done.clone())
-            }
-            cpal::SampleFormat::I32 => {
-                build::<i32>(&device, &config, channels, receiver, done.clone())
-            }
+            cpal::SampleFormat::F32 => build::<f32>(&device, &config, channels, receiver, d, h),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &config, channels, receiver, d, h),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &config, channels, receiver, d, h),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &config, channels, receiver, d, h),
             other => return Err(format!("unsupported output sample format {other:?}")),
         }?;
         stream.play().map_err(|e| format!("starting audio: {e}"))?;
@@ -61,17 +141,31 @@ impl Player {
             sender: Some(sender),
             resampler: Resampler::new(source_rate, device_rate),
             done,
+            health,
             stream,
         })
     }
 
-    /// Queues samples at the source rate. Blocks while the queue is full;
-    /// returns `false` if playback has gone away.
+    /// Queues samples at the source rate. Waits while the queue is full;
+    /// returns `false` if playback has gone away or the device has stalled.
     pub fn push(&mut self, samples: &[f32]) -> bool {
-        let piece = self.resampler.process(samples);
-        match &self.sender {
-            Some(sender) => sender.send(piece).is_ok(),
-            None => false,
+        let mut piece = self.resampler.process(samples);
+        let Some(sender) = &self.sender else {
+            return false;
+        };
+        loop {
+            if self.health.stalled() {
+                eprintln!("pocket-speak: {STALLED}");
+                return false;
+            }
+            match sender.try_send(piece) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) => {
+                    piece = back;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
         }
     }
 
@@ -80,16 +174,20 @@ impl Player {
         self.push(&zeros)
     }
 
-    /// Waits until everything queued has been played.
-    pub fn finish(mut self) {
+    /// Waits until everything queued has been played, or the device stalls.
+    pub fn finish(mut self) -> Result<(), String> {
         self.sender = None;
         while !self.done.load(Ordering::Acquire) {
+            if self.health.stalled() {
+                return Err(STALLED.to_string());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         // The callback has handed its last samples to the device; give the
         // device buffer time to reach the speaker before the stream drops.
         std::thread::sleep(Duration::from_millis(250));
         drop(self.stream);
+        Ok(())
     }
 }
 
@@ -99,16 +197,19 @@ fn build<T>(
     channels: usize,
     receiver: Receiver<Vec<f32>>,
     done: Arc<AtomicBool>,
+    health: Arc<Health>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let mut current: Vec<f32> = Vec::new();
     let mut position = 0;
+    let mut errors = ErrorLog::default();
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                health.mark_ok();
                 for frame in data.chunks_mut(channels) {
                     if position >= current.len() {
                         match receiver.try_recv() {
@@ -134,7 +235,11 @@ where
                     }
                 }
             },
-            |error| eprintln!("pocket-speak: audio stream error: {error}"),
+            move |error| {
+                for line in errors.record(error.to_string()) {
+                    eprintln!("{line}");
+                }
+            },
             None,
         )
         .map_err(|e| format!("opening audio output: {e}"))
@@ -186,7 +291,44 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
-    use super::Resampler;
+    use super::{ErrorLog, Resampler, STALL_MS, stalled_at};
+
+    #[test]
+    fn a_run_of_one_error_prints_once_then_a_count() {
+        let mut log = ErrorLog::default();
+        let mut printed = log.record("POLLERR".into());
+        for _ in 0..10_000 {
+            printed.extend(log.record("POLLERR".into()));
+        }
+        printed.extend(log.record("underrun".into()));
+        assert_eq!(
+            printed,
+            [
+                "pocket-speak: audio stream error: POLLERR",
+                "pocket-speak: (the last error repeated 10000 more times)",
+                "pocket-speak: audio stream error: underrun",
+            ]
+        );
+    }
+
+    #[test]
+    fn alternating_errors_each_print() {
+        let mut log = ErrorLog::default();
+        let printed: Vec<_> = ["a", "b", "a"]
+            .into_iter()
+            .flat_map(|m| log.record(m.into()))
+            .collect();
+        assert_eq!(printed.len(), 3);
+    }
+
+    #[test]
+    fn a_device_is_stalled_only_past_the_limit() {
+        assert!(!stalled_at(0, STALL_MS));
+        assert!(stalled_at(0, STALL_MS + 1));
+        assert!(!stalled_at(5_000, 5_000 + STALL_MS));
+        // A data callback racing ahead of the reader's clock is not a stall.
+        assert!(!stalled_at(10, 5));
+    }
 
     #[test]
     fn doubling_the_rate_doubles_the_length_across_calls() {
