@@ -62,9 +62,10 @@ LANGUAGES = {
 # Upstream's value when a config does not set default_temperature.
 DEFAULT_TEMPERATURE = 0.3
 
-# The stock voices' precomputed states: the revision pocket_tts/utils/utils.py
-# pins in get_predefined_voice (upstream's rust/src/defaults.rs pins an older
-# one, which lacks the 2026-10 models).
+# The stock voices' precomputed states. Upstream's get_predefined_voice (Python
+# and Rust) now pins 0fc18535, which adds english_2026-10_wer_rl; every file
+# pinned here is byte-identical there, so this pin stays until an offered model
+# needs a file only a newer revision has.
 VOICE_REPO = "kyutai/pocket-tts-without-voice-cloning"
 VOICE_REVISION = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"
 
