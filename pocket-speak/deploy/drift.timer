@@ -1,0 +1,10 @@
+# Proposed, not installed: see drift.service.
+[Unit]
+Description=pocket-speak drift check, hourly
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
