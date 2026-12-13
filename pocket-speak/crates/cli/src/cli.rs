@@ -9,7 +9,7 @@
 //!   no argument, print the setting.
 //! - `voice [list|ID]`: print the voice, list the catalogue, or switch
 //!   (downloading the voice first if needed) and play a sample.
-//! - `version` and `doctor`.
+//! - `version`, `doctor`, and `phone [--dry-run] [FILE]` (Linux).
 //!
 //! On Linux the selection is Wayland's primary selection and the clipboard
 //! the regular one, both through `wl-paste`; notes go to `omarchy-osd` for
@@ -23,7 +23,7 @@ use crate::actions::{self, Action, Desk, Source};
 use crate::kit::Kit;
 
 /// The commands this module answers.
-pub const VERBS: [&str; 8] = [
+pub const VERBS: [&str; 9] = [
     "read",
     "toggle",
     "auto",
@@ -31,6 +31,7 @@ pub const VERBS: [&str; 8] = [
     "voice",
     "version",
     "doctor",
+    "phone",
     "_note",
 ];
 
@@ -161,6 +162,7 @@ fn command(verb: &str, args: &mut Vec<String>) -> Result<ExitCode, String> {
             })?;
             Ok(done(crate::doctor::run(&kit)))
         }
+        "phone" => phone(args),
         "_note" => {
             // The reader's --on-error: TITLE then the message.
             let title = args.first().cloned().unwrap_or_default();
@@ -227,6 +229,33 @@ fn voice(kit: &Kit, desk: &mut CliDesk, arg: Option<String>) -> Result<ExitCode,
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "linux")]
+fn phone(args: &mut [String]) -> Result<ExitCode, String> {
+    let dry_run = args.first().is_some_and(|a| a == "--dry-run");
+    let rest = if dry_run { &args[1..] } else { &args[..] };
+    let text = match rest {
+        [] => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("reading stdin: {e}"))?;
+            text
+        }
+        [file] => std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?,
+        _ => return Err("phone takes [--dry-run] [FILE]".into()),
+    };
+    match crate::phone::send(&text, dry_run) {
+        Some(how) if dry_run => println!("{how}"),
+        _ => {}
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn phone(_args: &mut [String]) -> Result<ExitCode, String> {
+    Err("`phone` is Linux-only".into())
 }
 
 /// The platform under a command line client.

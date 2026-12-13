@@ -150,6 +150,9 @@ fn platform(kit: &Kit, r: &mut Report) {
             None => r.warn(&format!("{program} not found: no {why}")),
         }
     }
+    if kit.config().phone() {
+        r.ok("phone=on: the Stop hook sends replies to the phone's terminal (OSC 7502)");
+    }
     // Hyprland's keys, from its config files: `hyprctl binds` shows a Lua
     // config's commands only as handles.
     let hypr = std::env::var_os("XDG_CONFIG_HOME")

@@ -13,8 +13,9 @@
 //!   the default, keeps it), `copy_key` (Windows: `ctrl+insert`, `ctrl+c`,
 //!   or `none`: never copy, UI Automation only), `output` (`null`: play to
 //!   no device), `notes` (`off`: no notes, only the log), `keys` (Windows,
-//!   `off`: the tray holds no keys; for a test kit beside the real one).
-//!   `HYPHA_TTS_VOICE` overrides
+//!   `off`: the tray holds no keys; for a test kit beside the real one) and
+//!   `phone` (Linux, `on`: the Stop hook also sends each reply to the
+//!   terminal as OSC 7502, for the phone). `HYPHA_TTS_VOICE` overrides
 //!   `voice`. Unknown keys are kept.
 //! - `state\autospeak`: `on` or `off`.
 //! - `voices.tsv`: the voice catalogue (id, name, accent, group); the one
@@ -336,6 +337,12 @@ impl Config {
         self.get("idle_exit")
             .and_then(|t| t.parse().ok())
             .unwrap_or(0)
+    }
+
+    /// Whether the Stop hook sends replies to the phone (`phone=on`, Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn phone(&self) -> bool {
+        self.get("phone") == Some("on")
     }
 
     pub fn null_output(&self) -> bool {

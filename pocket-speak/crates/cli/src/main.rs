@@ -14,6 +14,8 @@ mod doctor;
 mod hook;
 mod install;
 mod kit;
+#[cfg(target_os = "linux")]
+mod phone;
 #[cfg(windows)]
 mod pipe;
 mod playback;
@@ -51,6 +53,7 @@ usage: pocket-speak [options] < text
        pocket-speak voice [list|ID]
        pocket-speak version | doctor
        pocket-speak hook claude [--home DIR] [--wsl-root ROOT] < hook-json
+       pocket-speak phone [--dry-run] [FILE]                (Linux)
        pocket-speak tray [--home DIR] [--no-keys | --stop]   (Windows)
        pocket-speak selection [--window HWND [--probe | --key SECS]]  (Windows)
        pocket-speak device
@@ -101,7 +104,8 @@ running). `doctor` checks the model, voice, reader, keys and hook. The kit's
 files are listed under `hook claude` below.
 
 `hook claude` is Claude Code's Stop hook: it saves the reply to the kit's
-run/claude-last.md and, with auto-speak on, queues it on the reader, starting one if none runs.
+run/claude-last.md, sends it to the phone's terminal with `phone=on` (Linux),
+and, with auto-speak on, queues it on the reader, starting one if none runs.
 The kit is --home, else $POCKET_SPEAK_HOME, else %LOCALAPPDATA%\\pocket-speak
 (Windows); on Linux the config in $XDG_CONFIG_HOME/pocket-speak, auto-speak
 in $XDG_STATE_HOME/pocket-speak, the rest in $XDG_RUNTIME_DIR/pocket-speak.

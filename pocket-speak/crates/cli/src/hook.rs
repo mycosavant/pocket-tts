@@ -4,7 +4,8 @@
 //! Reads the hook's JSON on stdin. The reply is `last_assistant_message`
 //! when Claude Code sends it, else the assistant text after the last user
 //! line of `transcript_path`. It is saved to `run\claude-last.md` (for the
-//! "last reply" key) and, when auto-speak is on, sent to the reader: queued
+//! "last reply" key), sent to the phone's terminal with `phone=on` (Linux,
+//! see `phone`), and, when auto-speak is on, sent to the reader: queued
 //! (unless `auto_policy=replace`), cut to its first paragraph unless
 //! `auto_length=full`, with the id `SESSION:HASH` (the first 16 hex digits
 //! of the SHA-256 of the whole reply and a newline, as claude-save.ps1) so a
@@ -95,6 +96,25 @@ pub fn run(args: HookArgs) {
         return;
     }
     let config = kit.config();
+    // The phone first, as hypha-claude-save did: starting a reader can
+    // take seconds, and the hook may be killed on its timeout. Its write is
+    // bounded (see `phone`).
+    let send_to_phone = || {
+        // The phone too (Linux, `phone=on`): the reply as OSC 7502 to the
+        // session's terminal. To hear it on the phone only, turn auto-speak off.
+        #[cfg(target_os = "linux")]
+        if config.phone() {
+            // POCKET_SPEAK_PHONE_DRY_RUN=1: find the terminal, send nothing (a
+            // test must not make the phone speak).
+            let dry_run = std::env::var_os("POCKET_SPEAK_PHONE_DRY_RUN").is_some();
+            match crate::phone::send(&reply, dry_run) {
+                Some(how) if dry_run => note(&format!("phone: would send to {how}")),
+                Some(how) => note(&format!("phone: sent to {how}")),
+                None => note("phone: no terminal found"),
+            }
+        }
+    };
+    send_to_phone();
     if !kit.auto() {
         return;
     }

@@ -435,8 +435,9 @@ same on both systems:
 | `stop`, `skip`, `status`, `quit` | as before; `status` with no reader prints the state file's JSON with `"server":false` (exit 3) |
 | `auto [on\|off\|toggle]`, `auto-length [paragraph\|full\|toggle]` | set, or with no argument print |
 | `voice [list\|ID]` | print, list (✓ current, ↓ installed), or switch (installing the voice first) and play a sample |
-| `hook claude` | the Stop hook, on Linux as on Windows |
+| `hook claude` | the Stop hook, on Linux as on Windows, plus the phone below |
 | `version`, `doctor` | the build (`0.1.0 (COMMIT)`, also in `status` and the tray's menu); what a read depends on, one line each |
+| `phone [--dry-run] [FILE]` | (Linux) the OSC 7502 the hook sends, by hand |
 
 Each is an `actions::Action` against a `Desk`, as the tray's keys are; a
 command line client's Desk starts the reader when none answers, the tray's
@@ -444,7 +445,7 @@ waits for its own.
 
 - **The kit's files follow XDG on Linux**: the config in
   `$XDG_CONFIG_HOME/pocket-speak/config` (same keys as hypha-speak's, plus
-  `idle_exit`), auto-speak in `$XDG_STATE_HOME/pocket-speak/autospeak`,
+  `phone` and `idle_exit`), auto-speak in `$XDG_STATE_HOME/pocket-speak/autospeak`,
   the socket, state, last reply and logs in `$XDG_RUNTIME_DIR/pocket-speak/`
   (`$XDG_STATE_HOME/pocket-speak/run/` with no runtime directory, never
   `/tmp`). `--home DIR` or `$POCKET_SPEAK_HOME` makes it one directory, as on
@@ -477,6 +478,13 @@ waits for its own.
   the rest through `notify-send`, and always on stderr; `notes=off` keeps
   only stderr. A command's own log (each key's source, length and timing)
   is `run/cli.log`, rotated as above.
+- **The phone** (`phone=on`): the hook writes the reply as OSC 7502 to the
+  Claude session's terminal, which the phone's SSH terminal reads aloud. A
+  port of warp-dev's `speak-to-phone.sh`: `/dev/tty`, else the first
+  terminal on fd 0-2 up the ancestors (past a Claude Code `bg-pty-host`),
+  tmux passthrough for a tmux pane, 32 KiB at most, cut at a character.
+  Terminals are opened with `O_NOCTTY`. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
+  the hook log where it would write instead.
 - **Version.** `build.rs` embeds `git rev-parse --short HEAD`, `-dirty` when
   tracked files had changes when it last ran (it reruns when HEAD moves or
   this crate's `src` changes, not when the engine does), or
@@ -491,14 +499,15 @@ waits for its own.
   instead of starting a second. The state file, lock and logs are made
   owner-only; a whole-file write makes its temporary file new, never through
   a link left at its name. A request is cut to the server's 4 MiB (a bigger
-  one could wedge a Windows client and the tray's worker). A started reader is not given
+  one could wedge a Windows client and the tray's worker). The phone's write
+  and its tmux question each get 1 s at most. A started reader is not given
   the starter's voice (clients name theirs), and a `--home` kit is passed on
   to its notes. Every reader logs each read's first audio.
 
 ### What was run on Linux, 2026-12-12 (hypha: Omarchy, Hyprland, PipeWire)
 
-- 56 tests, `clippy -D warnings`, fmt, at this commit and at each one below
-  it; each new test made to fail once by breaking the rule it pins.
+- 61 tests (56 before the phone), `clippy -D warnings`, fmt, at each
+  commit of the branch; each new test made to fail once by breaking the rule it pins.
 - A scratch kit (`--home`, `output=null`, `notes=off`): `doctor` all ok;
   `status` with no reader printed the idle JSON (exit 3). The hook with
   auto-speak off saved the reply (0600) and started nothing; with it on, it
@@ -517,6 +526,16 @@ waits for its own.
 - On Windows (effatha), this commit: build, 50 tests, clippy. Earlier, at the
   same commands' first version: a scratch kit's hook started a scratch tray
   in 419 ms; `read -`, `toggle`, `auto-length`; `tray --stop`.
+- The phone (commit "the Stop hook reads replies to the phone"): tests for
+  the base64, the cut at a character, tmux's wrapping and a pty nobody
+  drains (the write gives up at 1 s); the hook's dry run from a Claude Code
+  session found `/dev/pts/3`, the terminal `speak-to-phone.sh` found, and
+  the same through `setsid`. Not run: the phone hearing a reply, a tmux pane.
+- The desk switched, 2026-12-12: this binary in `~/.local/bin`, omamod's
+  shims and bar (branch `feat/pocket-speak-binary`), the five F10 binds
+  calling pocket-speak (`hyprctl reload`, `configerrors` empty), config and
+  auto-speak copied to the new places with the old left for a rollback. The
+  old reader was asked to `quit` when idle, after the hook shim was swapped.
 
 ### Not established on Linux
 
