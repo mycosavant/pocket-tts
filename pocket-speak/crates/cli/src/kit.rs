@@ -15,7 +15,9 @@
 //!   no device), `notes` (`off`: no notes, only the log), `keys` (Windows,
 //!   `off`: the tray holds no keys; for a test kit beside the real one) and
 //!   `phone` (Linux, `on`: the Stop hook also sends each reply to the
-//!   terminal as OSC 7502, for the phone). `HYPHA_TTS_VOICE` overrides
+//!   terminal as OSC 7502, for the phone) and `terminal_classes` (Linux:
+//!   the window classes in which F10 may read a recent copy, commas or
+//!   whitespace, `none` for nowhere; default [`TERMINAL_CLASSES`]). `HYPHA_TTS_VOICE` overrides
 //!   `voice`. Unknown keys are kept.
 //! - `state\autospeak`: `on` or `off`.
 //! - `voices.tsv`: the voice catalogue (id, name, accent, group); the one
@@ -255,6 +257,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
+/// Terminals' window classes, by default: ghostty (its own class and the
+/// one the maintainer's desk gives it), foot, kitty, Alacritty, WezTerm,
+/// and the Warp fork.
+#[cfg_attr(windows, allow(dead_code))]
+pub const TERMINAL_CLASSES: &[&str] = &[
+    "com.mitchellh.ghostty",
+    "dev.hypha.term",
+    "foot",
+    "footclient",
+    "kitty",
+    "alacritty",
+    "Alacritty",
+    "org.wezfurlong.wezterm",
+    "dev.warp.WarpOss",
+];
+
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     values: Vec<(String, String)>,
@@ -318,6 +336,23 @@ impl Config {
         self.get("queue_max")
             .and_then(|t| t.parse().ok())
             .unwrap_or(3)
+    }
+
+    /// The window classes (Hyprland's `class`) that are terminals, for
+    /// `read selection` on Linux: `terminal_classes=` (commas or
+    /// whitespace; `none`: never read a recent copy), else
+    /// [`TERMINAL_CLASSES`] (an empty value is unset, so the defaults).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn terminal_classes(&self) -> Vec<String> {
+        match self.get("terminal_classes") {
+            Some("none") => Vec::new(),
+            Some(list) => list
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect(),
+            None => TERMINAL_CLASSES.iter().map(|c| c.to_string()).collect(),
+        }
     }
 
     /// The key the clipboard fallback sends: `ctrl+insert`, `ctrl+c`, or

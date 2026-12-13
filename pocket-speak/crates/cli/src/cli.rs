@@ -290,8 +290,8 @@ impl Desk for CliDesk {
             .map(|found| (found.text, found.how))
     }
     /// The primary selection, unless the clipboard changed after it and in
-    /// the last [`actions::RECENT_COPY`]: a program that draws its own
-    /// selection copies it there (see `watch`). A clipboard that cannot be
+    /// the last [`actions::RECENT_COPY`] and a terminal is focused: a
+    /// program that draws its own selection copies it there (see `watch`). A clipboard that cannot be
     /// read falls back to the primary selection. With no reader, nothing
     /// watches, so the primary selection is read and, if empty, the reader
     /// is started (without waiting) so later copies are seen, for as long
@@ -306,12 +306,27 @@ impl Desk for CliDesk {
             watch::changed_ago(&dir, Which::Primary, now),
             watch::changed_ago(&dir, Which::Clipboard, now),
         ) {
-            match wl_paste(&[]) {
-                Ok(text) if !text.trim().is_empty() => {
-                    return Ok((text, "clipboard (recent copy)".into()));
+            let class = watch::focused_class("hyprctl", watch::CLASS_WAIT);
+            if watch::terminal_focused(&class, &self.kit.config().terminal_classes()) {
+                crate::log(&format!(
+                    "pocket-speak: a recent copy, in a terminal ({})",
+                    class.as_deref().unwrap_or_default()
+                ));
+                match wl_paste(&[]) {
+                    Ok(text) if !text.trim().is_empty() => {
+                        return Ok((text, "clipboard (recent copy)".into()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => crate::log(&format!("pocket-speak: the recent copy: {e}")),
                 }
-                Ok(_) => {}
-                Err(e) => crate::log(&format!("pocket-speak: the recent copy: {e}")),
+            } else {
+                crate::log(&format!(
+                    "pocket-speak: a recent copy, not read: {}",
+                    match &class {
+                        Ok(class) => format!("{class} is not in terminal_classes"),
+                        Err(e) => e.clone(),
+                    }
+                ));
             }
         }
         let text = wl_paste(&["--primary"])?;

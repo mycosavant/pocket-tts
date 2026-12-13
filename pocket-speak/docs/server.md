@@ -577,7 +577,16 @@ passed by `reader::serve_args`) runs `wl-paste --primary --watch` and
 `primary.changed` / `clipboard.changed` in the run directory. `read
 selection` takes the clipboard when it changed after the primary selection
 and within `actions::RECENT_COPY` (15 s, the Windows tray's window), logged
-as `via clipboard (recent copy)`; otherwise the primary selection. The
+as `via clipboard (recent copy)`, and, as on Windows, only in a terminal:
+the focused window's class (`hyprctl activewindow -j`, 300 ms at most;
+3-4 ms measured on hypha) must be in `terminal_classes=` in the config
+(default `kit::TERMINAL_CLASSES`: ghostty's own class and `dev.hypha.term`,
+foot, kitty, Alacritty, WezTerm, `dev.warp.WarpOss`). Any failure to learn
+the class (no Hyprland, a hang, no focused window) reads the primary
+selection, so outside Hyprland (sway, GNOME, KDE) the rule is off. Each
+decision is logged in `cli.log` with the class. Windows also asks that the
+terminal have nothing selected; Linux cannot learn that, and the recency
+stands in for it. `terminal_classes=none` turns the rule off. The
 first event of each watch (what was already there) is not a change; a
 change to nothing or to something marked sensitive removes the mark. With
 no reader running nothing is watched: the primary selection is read and,
@@ -598,7 +607,13 @@ whose GTK build took no events from a virtual pointer there; a small
 - nothing selected, no reader: `0 chars via primary selection`, and the
   reader started with both watchers;
 - a drag in a plain foot: `18 chars via primary selection`;
-- a drag in Claude Code in foot: `84 chars via clipboard (recent copy)`;
+- a drag in Claude Code in foot: `84 chars via clipboard (recent copy)`
+  (before the class check was added, same day; on that headless sway there
+  is no `hyprctl`, so this build reads the primary selection there);
+- a copy 0.3 s old with a fake `hyprctl` on PATH: class `foot` read the
+  copy; class `zen` read the primary selection ("zen is not in
+  terminal_classes"); no Hyprland reachable read the primary selection
+  ("hyprctl: exit status: 1");
 - that copy, then a drag in a plain foot 5 s later: `20 chars via primary
   selection`;
 - a copy in Claude Code read 16 s later: `20 chars via primary selection`;
@@ -615,12 +630,12 @@ drop, no pause before a restart, a sensitive copy counted.
 
 **Not established:** a physical F10 on hypha in a real ghostty with Claude
 Code; tmux or vim with the mouse on, which copy their own way. **Known
-limits:** a password copied from a manager that does not mark it sensitive
-(`x-kde-passwordManagerHint`; KeePassXC does, others not checked) in the 15
-s before F10 is read aloud, even with text in the primary selection: the
-Windows rule asks also that a terminal be focused with nothing selected,
-which this does not (no focused-window check on Linux). And a clipboard
-keeper that copies again by itself counts as a copy: `hypha.clipboard` seems to put its last entry back when the clipboard
+limits:** in a terminal, a password copied from a manager that does not
+mark it sensitive (`x-kde-passwordManagerHint`; KeePassXC does, others not
+checked) in the 15 s before F10 is read aloud, even when that terminal has
+a selection of its own (copied in the manager, then pasted into a `sudo`
+prompt). Proposed, not built: mark the focused window's address with each
+copy and count the copy only if the same window is focused at F10. A clipboard keeper that copies again by itself counts as a copy: `hypha.clipboard` seems to put its last entry back when the clipboard
 empties (READ: `Clipboard.qml`'s "persisted echo", not run): closing the
 program that copied would then make F10 read that entry for 15 s unless
 something was selected since.

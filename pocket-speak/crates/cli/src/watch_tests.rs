@@ -204,3 +204,46 @@ fn a_failing_watcher_waits_before_trying_again_and_stops_mid_wait() {
     drop_within(watchers, Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_recent_copy_counts_only_in_a_known_terminal() {
+    let terminals: Vec<String> = ["foot", "dev.hypha.term"].map(String::from).to_vec();
+    assert!(super::terminal_focused(
+        &Ok("dev.hypha.term".into()),
+        &terminals
+    ));
+    assert!(!super::terminal_focused(&Ok("zen".into()), &terminals));
+    // Case matters: Hyprland's classes are exact.
+    assert!(!super::terminal_focused(&Ok("Foot".into()), &terminals));
+    // Not knowing is not a terminal.
+    assert!(!super::terminal_focused(
+        &Err("no hyprctl".into()),
+        &terminals
+    ));
+}
+
+#[test]
+fn the_focused_class_comes_from_hyprctl_or_not_at_all() {
+    use super::focused_class;
+    let dir = scratch("class");
+    let wait = Duration::from_millis(300);
+    let ok = script(
+        &dir,
+        "ok",
+        r#"[ "$*" = "activewindow -j" ] || exit 9; echo '{"class": "dev.hypha.term", "title": "x"}'"#,
+    );
+    assert_eq!(focused_class(&ok, wait).unwrap(), "dev.hypha.term");
+    // Nothing focused: Hyprland prints an empty object.
+    let none = script(&dir, "none", "echo '{}'");
+    assert!(focused_class(&none, wait).is_err());
+    let garbage = script(&dir, "garbage", "echo 'Invalid'");
+    assert!(focused_class(&garbage, wait).is_err());
+    let fails = script(&dir, "fails", r#"echo '{"class": "foot"}'; exit 1"#);
+    assert!(focused_class(&fails, wait).is_err());
+    let hung = script(&dir, "hung", "exec sleep 30");
+    let started = Instant::now();
+    assert!(focused_class(&hung, wait).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(focused_class(&dir.join("absent").to_string_lossy(), wait).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

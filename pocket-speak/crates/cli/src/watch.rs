@@ -11,7 +11,12 @@
 //! last changed in a file beside its socket (`primary.changed`,
 //! `clipboard.changed`: milliseconds since the epoch). A read of the
 //! selection takes the clipboard when it changed more recently than the
-//! primary selection and within [`RECENT_COPY`], the Windows tray's window.
+//! primary selection and within [`RECENT_COPY`], the Windows tray's window,
+//! and only in a terminal (Windows also asks that the terminal have nothing
+//! selected, which Linux cannot learn; the recency stands in for it): the focused window's class
+//! (`hyprctl activewindow -j`, 300 ms at most) must be in the config's
+//! `terminal_classes`. Any failure to learn the class reads the primary
+//! selection: a copy is never read on a guess.
 //!
 //! `wl-paste --watch` runs its command once on start for what is already
 //! there, then once per change; the first is not a change and is skipped. A
@@ -19,7 +24,7 @@
 //! (wl-paste's `CLIPBOARD_STATE`, set only for a copy that offers
 //! `x-kde-passwordManagerHint`), removes the mark: it never makes the
 //! clipboard count. A manager that sends no hint is not caught: a password
-//! copied in the 15 s before F10 is read like any other copy. While the
+//! copied in the 15 s before F10 in a terminal is read like any other copy. While the
 //! watchers run, `watching` in the same directory holds the reader's pid.
 //! Children die with the reader (killed when the watchers
 //! drop, and sent SIGTERM by the kernel if the reader dies first); one that
@@ -89,6 +94,69 @@ pub fn changed_ago(dir: &Path, which: Which, now: SystemTime) -> Option<Duration
 /// [`RECENT_COPY`], and after the primary selection did.
 pub fn clipboard_counts(primary_ago: Option<Duration>, clipboard_ago: Option<Duration>) -> bool {
     clipboard_ago.is_some_and(|clip| clip <= RECENT_COPY && primary_ago.is_none_or(|p| clip < p))
+}
+
+/// How long `hyprctl` may take to name the focused window.
+pub const CLASS_WAIT: Duration = Duration::from_millis(300);
+
+/// The focused window's class, from `program activewindow -j` (Hyprland).
+/// An error when it fails, hangs past `wait`, or names no window.
+pub fn focused_class(program: &str, wait: Duration) -> Result<String, String> {
+    let out = run_with(program, &["activewindow", "-j"], wait)?;
+    let json: serde_json::Value = serde_json::from_slice(&out)
+        .map_err(|e| format!("{program} activewindow: not JSON ({e})"))?;
+    json.get("class")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{program} activewindow: no focused window"))
+}
+
+/// Whether the recent copy may stand in for the selection: the focused
+/// window is known and is a terminal.
+pub fn terminal_focused(class: &Result<String, String>, terminals: &[String]) -> bool {
+    class
+        .as_ref()
+        .is_ok_and(|class| terminals.iter().any(|t| t == class))
+}
+
+/// `program args`' output, if it exits 0 within `wait` (killed past it).
+fn run_with(program: &str, args: &[&str], wait: Duration) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let reading = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = (&mut stdout).take(1 << 20).read_to_end(&mut bytes);
+        bytes
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{program} did not answer in {} ms",
+                    wait.as_millis()
+                ));
+            }
+            Err(e) => return Err(format!("{program}: {e}")),
+        }
+    };
+    let bytes = reading.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{program}: {status}"));
+    }
+    Ok(bytes)
 }
 
 /// The pause after a watcher's first failure, and the most it doubles to.
