@@ -192,8 +192,9 @@ fn the_snippet_and_error_are_escaped_json() {
     assert_eq!(
         json,
         format!(
-            r#"{{"state":"speaking","text":"She said \"stop\"\\ and left.","source":"test","queued":0,"server":true,"pid":{},"error":"audio output stopped: \"x\""}}"#,
-            std::process::id()
+            r#"{{"state":"speaking","text":"She said \"stop\"\\ and left.","source":"test","queued":0,"server":true,"pid":{},"version":"{}","error":"audio output stopped: \"x\""}}"#,
+            std::process::id(),
+            crate::version()
         )
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -312,4 +313,100 @@ fn an_id_decides_the_duplicate_check_when_both_have_one() {
         queue.say(with_id("Other text.", "s1:def"), Mode::Queue, 3),
         Accepted::Duplicate
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dead_readers_speaking_state_is_settled_idle() {
+    use super::settle_state;
+    let dir = scratch("settle");
+    let path = dir.join("state.json");
+    // No file: idle, and no reader.
+    let none: serde_json::Value = serde_json::from_str(&settle_state(&path)).unwrap();
+    assert_eq!(none["state"], "idle");
+    assert_eq!(none["server"], false);
+    assert!(path.exists(), "written for a bar to watch");
+    // A reader that died mid-read: reset, and the file too.
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let pid = dead.id();
+    dead.wait().unwrap();
+    std::fs::write(
+        &path,
+        format!(r#"{{"state":"speaking","text":"x","queued":1,"server":true,"pid":{pid}}}"#),
+    )
+    .unwrap();
+    let settled: serde_json::Value = serde_json::from_str(&settle_state(&path)).unwrap();
+    assert_eq!(settled["state"], "idle");
+    assert_eq!(settled["error"], "the reader exited mid-read");
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(file["state"], "idle");
+    // An idle state is kept as it is.
+    std::fs::write(&path, r#"{"state":"idle","text":"","pid":1}"#).unwrap();
+    let idle: serde_json::Value = serde_json::from_str(&settle_state(&path)).unwrap();
+    assert_eq!(idle["pid"], 1);
+    assert_eq!(idle["server"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lock_let_go_within_the_wait_is_taken() {
+    use super::take_lock;
+    use std::time::Duration;
+    let dir = scratch("lock");
+    let path = dir.join("server.lock");
+    let holder = take_lock(&path, Duration::ZERO).unwrap().unwrap();
+    // Held and not let go: no lock, after the wait.
+    assert!(
+        take_lock(&path, Duration::from_millis(100))
+            .unwrap()
+            .is_none()
+    );
+    // A reader that is exiting lets go 300 ms in: the new one gets it.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(holder);
+    });
+    assert!(take_lock(&path, Duration::from_secs(3)).unwrap().is_some());
+    releaser.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_body_past_the_limit_is_cut_at_a_character() {
+    use super::{MAX_REQUEST, fit_body};
+    assert_eq!(fit_body("say", "short"), "short");
+    let long = "é".repeat(MAX_REQUEST as usize);
+    let cut = fit_body("say x=1", &long);
+    assert!(cut.len() + "say x=1".len() + 32 <= MAX_REQUEST as usize);
+    assert!(cut.len() + 2 > MAX_REQUEST as usize - "say x=1".len() - 32);
+}
+
+#[test]
+fn a_live_readers_speaking_state_is_kept() {
+    let dir = scratch("settle-alive");
+    let path = dir.join("state.json");
+    std::fs::write(&path, r#"{"state":"speaking","text":"x","pid":42}"#).unwrap();
+    let kept: serde_json::Value =
+        serde_json::from_str(&super::settle_state_with(&path, |_| true)).unwrap();
+    assert_eq!(kept["state"], "speaking");
+    assert_eq!(kept["server"], false);
+    let settled: serde_json::Value =
+        serde_json::from_str(&super::settle_state_with(&path, |_| false)).unwrap();
+    assert_eq!(settled["state"], "idle");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_state_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("mode");
+    let path = dir.join("state.json");
+    super::settle_state(&path);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

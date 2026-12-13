@@ -1,55 +1,23 @@
-//! A log with a ceiling: `serve --log PATH` writes its diagnostics here and
-//! stops at [`LOG_MAX`] bytes for the life of the process.
-//!
-//! On Linux hypha-speak caps the reader's stderr with `head -c` (a wedged
-//! device once made a one-shot read write 4 GB of one error line, 2026-12-12).
-//! Windows has no such pipe to put in the way, so the reader caps itself.
+//! Logs with a ceiling: `serve --log PATH`, the tray's and the hook's.
+//! Each rotates to `NAME.old` past [`LOG_MAX`], so at most twice that is on
+//! disk. A wedged device once made a one-shot read write 4 GB of one error
+//! line (2026-12-12); a reader that stays loaded for weeks must keep its
+//! latest lines, so its log rotates rather than stopping at a cap for life
+//! (as `serve --log` did until 2026-12-12).
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Where `log()` lines go: a [`Capped`] file for `serve`, a [`Rotating`] one
-/// for the tray and the hook, which may run for weeks.
+/// Where `log()` lines go: a [`Rotating`] file.
 pub trait Sink: Send {
     fn line(&mut self, line: &str) -> io::Result<()>;
 }
 
-impl Sink for Capped<File> {
-    fn line(&mut self, line: &str) -> io::Result<()> {
-        Capped::line(self, line)
-    }
-}
-
-/// What a reader's log may hold, as hypha-speak's `head -c 65536`.
+/// What a log may hold before it rotates, so at most twice this on disk:
+/// hypha-speak's `head -c 65536`, kept for life when the reader was
+/// short-lived.
 pub const LOG_MAX: u64 = 64 << 10;
-
-pub struct Capped<W> {
-    inner: W,
-    left: u64,
-}
-
-impl<W: Write> Capped<W> {
-    pub fn new(inner: W, max: u64) -> Self {
-        Capped { inner, left: max }
-    }
-
-    /// Writes `line` and a newline, or as much of them as the cap leaves.
-    pub fn line(&mut self, line: &str) -> io::Result<()> {
-        if self.left == 0 {
-            return Ok(());
-        }
-        let mut bytes = Vec::with_capacity(line.len() + 1);
-        bytes.extend_from_slice(line.as_bytes());
-        bytes.push(b'\n');
-        let n = bytes
-            .len()
-            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        self.left -= n as u64;
-        self.inner.write_all(&bytes[..n])?;
-        self.inner.flush()
-    }
-}
 
 /// A log kept under twice [`LOG_MAX`]: past `max` bytes the file becomes
 /// `NAME.old` (replacing the last one) and a new one starts.
@@ -63,10 +31,7 @@ pub struct Rotating {
 impl Rotating {
     /// Appends to `path`, counting what is already there.
     pub fn open(path: &Path, max: u64) -> io::Result<Rotating> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = private().append(true).open(path)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Rotating {
             path: path.to_path_buf(),
@@ -84,7 +49,7 @@ impl Rotating {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        self.file = Some(File::create(&self.path)?);
+        self.file = Some(private().write(true).truncate(true).open(&self.path)?);
         self.written = 0;
         Ok(())
     }
@@ -107,6 +72,16 @@ impl Sink for Rotating {
         file.write_all(&bytes)?;
         file.flush()
     }
+}
+
+/// Options for a log file, owner-only on Unix when made: a log names what
+/// was read (lengths and sources, session ids).
+fn private() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// `2026-12-12T18:04:05Z`.
@@ -144,24 +119,7 @@ pub fn append(path: &Path, line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capped, Rotating, Sink};
-
-    #[test]
-    fn lines_stop_at_the_cap() {
-        let mut log = Capped::new(Vec::new(), 10);
-        log.line("abcd").unwrap();
-        log.line("efghij").unwrap();
-        log.line("never").unwrap();
-        assert_eq!(log.inner, b"abcd\nefghi");
-    }
-
-    #[test]
-    fn a_line_that_fits_is_written_whole() {
-        let mut log = Capped::new(Vec::new(), 100);
-        log.line("one").unwrap();
-        log.line("two").unwrap();
-        assert_eq!(log.inner, b"one\ntwo\n");
-    }
+    use super::{Rotating, Sink};
 
     #[test]
     fn timestamps_are_utc_iso() {

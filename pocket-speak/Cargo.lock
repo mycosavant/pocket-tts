@@ -1248,6 +1248,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "hound",
+ "libc",
  "pocket-tts-engine",
  "serde_json",
  "sha2",

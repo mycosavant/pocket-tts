@@ -9,7 +9,8 @@
 //! `auto_length=full`, with the id `SESSION:HASH` (the first 16 hex digits
 //! of the SHA-256 of the whole reply and a newline, as claude-save.ps1) so a
 //! hook that fires twice is read once. With no reader running it starts the
-//! tray (Windows) or `serve` (elsewhere), and waits up to 20 s for it.
+//! tray (Windows) or `serve` (elsewhere; see `reader`), and waits up to 20 s
+//! for it.
 //!
 //! From WSL, `--wsl-root '\\wsl.localhost\Ubuntu\'` (what `wslpath -w /`
 //! prints) turns a Linux `transcript_path` into a path Windows can open;
@@ -21,12 +22,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::kit::{Kit, write_atomic};
-use crate::serve::{self, ClientError};
+use crate::serve;
 
 /// The most of stdin the hook reads.
 const MAX_INPUT: u64 = 16 << 20;
@@ -68,7 +68,10 @@ pub fn run(args: HookArgs) {
             return;
         }
     };
-    let _ = std::fs::create_dir_all(kit.run_dir());
+    if let Err(e) = kit.ensure_run_dir() {
+        crate::log(&format!("pocket-speak hook: {e}"));
+        return;
+    }
     let log_path = kit.run_dir().join("hook.log");
     let note = |line: &str| crate::caplog::append(&log_path, line);
     let mut raw = Vec::new();
@@ -91,10 +94,10 @@ pub fn run(args: HookArgs) {
         note(&format!("saving the reply: {e}"));
         return;
     }
+    let config = kit.config();
     if !kit.auto() {
         return;
     }
-    let config = kit.config();
     let text = if config.auto_full() {
         reply.clone()
     } else {
@@ -119,7 +122,7 @@ pub fn run(args: HookArgs) {
         header.push_str(&format!(" voice={}", serve::encode(&voice)));
     }
     header.push_str(&format!(" id={}", serve::encode(&id)));
-    match send_starting(&kit, &header, &text) {
+    match crate::reader::send_starting(&kit, &header, &text) {
         Ok(reply) if reply.starts_with("ok") => note(&format!(
             "{} chars from session {session}: {reply}",
             text.chars().count()
@@ -164,7 +167,15 @@ pub fn reply_of(
         }
     };
     let reply = transcript_reply(&transcript);
-    (!reply.trim().is_empty()).then_some(reply)
+    if reply.trim().is_empty() {
+        // A change in the transcript's format would otherwise be silent.
+        note(&format!(
+            "{}: no assistant text after the last user line",
+            path.display()
+        ));
+        return None;
+    }
+    Some(reply)
 }
 
 /// A transcript path as this process can open it. A Linux path (from a
@@ -233,100 +244,6 @@ pub fn transcript_reply(transcript: &str) -> String {
         }
     }
     texts.join("\n\n")
-}
-
-/// Sends one request to the kit's reader, starting it if none answers.
-pub fn send_starting(kit: &Kit, header: &str, body: &str) -> Result<String, String> {
-    let socket = kit.socket();
-    match serve::request(&socket, header, body, Duration::ZERO) {
-        Ok(reply) if !reply.starts_with("err exiting") => return Ok(reply),
-        Ok(_) | Err(ClientError::NoServer) => {}
-        Err(ClientError::Other(e)) => return Err(e),
-    }
-    // A tray whose reader is down (no model, or backing off) would make the
-    // hook wait out 20 s on every turn: give it one short try instead.
-    if tray_running(kit) {
-        return match serve::request(&socket, header, body, Duration::from_millis(1500)) {
-            Ok(reply) => Ok(reply),
-            Err(ClientError::NoServer) => {
-                Err("a tray is running but its reader is not answering".into())
-            }
-            Err(ClientError::Other(e)) => Err(e),
-        };
-    }
-    start_reader(kit)?;
-    // A reader that is exiting answers `err exiting` until it has gone.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let reply = serve::request(&socket, header, body, Duration::from_millis(500));
-        let again = match &reply {
-            Ok(reply) => reply.starts_with("err exiting"),
-            Err(ClientError::NoServer) => true,
-            Err(ClientError::Other(_)) => false,
-        };
-        if !again || std::time::Instant::now() >= deadline {
-            return match reply {
-                Ok(reply) => Ok(reply),
-                Err(ClientError::NoServer) => Err("the reader did not start within 20 s".into()),
-                Err(ClientError::Other(e)) => Err(e),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[cfg(windows)]
-fn tray_running(kit: &Kit) -> bool {
-    crate::tray::running(kit)
-}
-
-#[cfg(not(windows))]
-fn tray_running(_kit: &Kit) -> bool {
-    false
-}
-
-/// Starts the resident reader, detached: the tray on Windows, `serve`
-/// elsewhere (with the kit's state and a 900 s idle exit, as hypha-speak).
-fn start_reader(kit: &Kit) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut command = std::process::Command::new(exe);
-    #[cfg(windows)]
-    {
-        command.arg("tray").arg("--home").arg(&kit.root);
-    }
-    #[cfg(not(windows))]
-    {
-        let config = kit.config();
-        command
-            .arg("serve")
-            .arg("--socket")
-            .arg(kit.socket())
-            .arg("--state")
-            .arg(kit.state_file())
-            .arg("--log")
-            .arg(kit.run_dir().join("server.log"))
-            .arg("--idle-exit")
-            .arg("900")
-            .arg("--model")
-            .arg(config.model())
-            .arg("--threads")
-            .arg(config.threads().to_string())
-            .arg("--max-queue")
-            .arg(config.queue_max().to_string());
-        if let Some(voice) = config.voice() {
-            command.arg("--voice").arg(voice);
-        }
-    }
-    command
-        .current_dir(&kit.root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::detach(&mut command);
-    command
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("starting the reader: {e}"))
 }
 
 #[cfg(test)]
