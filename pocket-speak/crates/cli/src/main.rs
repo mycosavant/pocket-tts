@@ -46,7 +46,7 @@ usage: pocket-speak [options] < text
        pocket-speak stop|skip|status|quit [--socket PATH]
        pocket-speak hook claude [--home DIR] [--wsl-root ROOT] < hook-json
        pocket-speak tray [--home DIR] [--no-keys | --stop]   (Windows)
-       pocket-speak selection [--window HWND [--probe]]    (Windows)
+       pocket-speak selection [--window HWND [--probe | --key SECS]]  (Windows)
        pocket-speak device
 
 Reads text on stdin and plays it. With --out, writes a WAV instead.
@@ -95,7 +95,8 @@ From WSL, --wsl-root \"$(wslpath -w /)\" lets it read a Linux transcript path.
 auto-speak, Win+Alt+F10 its length), an icon with a menu, and notes. Its log
 is run/tray.log. `tray --stop` closes the kit's running tray. `selection`
 prints what UI Automation finds selected (in the focused window, or in
---window HWND's tree); it never copies.
+--window HWND's tree); it never copies. `--key SECS` answers as F10 would,
+for --window's first text element, after watching the clipboard SECS seconds.
 ";
 
 struct Options {

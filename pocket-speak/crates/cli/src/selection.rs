@@ -16,6 +16,18 @@
 //! marked to stay out of clipboard history; the copied selection itself
 //! may still appear there (Win+V).
 //!
+//! **Terminals.** A program in Windows Terminal can draw a selection of its
+//! own (Claude Code's fullscreen view, tmux or vim with the mouse on), which
+//! the terminal does not know of: its TextPattern then says, truly, that
+//! nothing is selected (RAN 2026-12-12: a selection Windows Terminal holds
+//! is read through UI Automation). Such programs copy the selection when the
+//! mouse is let go (Claude Code's `copyOnSelect`), so a terminal with
+//! nothing selected reads the clipboard if it changed in the last 15 s
+//! ([`crate::actions::terminal_copy_counts`]); the worker notes when it
+//! changes ([`Reader::watch_clipboard`]). No key is sent to a terminal:
+//! with no selection of its own, Windows Terminal passes the copy key on to
+//! the program as input.
+//!
 //! UI Automation runs on the calling thread, which must be the tray's
 //! worker (a COM apartment of its own). Each call to a hung app times out
 //! after 2 s; a read makes up to a dozen, so a hung app can hold the worker
@@ -58,6 +70,9 @@ pub struct Found {
 /// UI Automation, made once per thread.
 pub struct Reader {
     automation: Option<IUIAutomation>,
+    /// The clipboard's sequence number when last looked at, and when it was
+    /// first seen to change (None: not since the Reader was made).
+    clipboard_seen: std::cell::Cell<(u32, Option<Instant>)>,
     /// A message-only window to own the clipboard while restoring it
     /// (EmptyClipboard with no owner makes SetClipboardData fail).
     owner: HWND,
@@ -99,18 +114,66 @@ impl Reader {
                 std::ptr::null(),
             )
         };
-        Reader { automation, owner }
+        // SAFETY: plain FFI.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        Reader {
+            automation,
+            clipboard_seen: std::cell::Cell::new((sequence, None)),
+            owner,
+        }
+    }
+
+    /// Notes whether the clipboard changed since last asked; called often
+    /// (the tray's worker, every 200 ms while idle), so a copy's time is
+    /// known to within that.
+    pub fn watch_clipboard(&self) {
+        // SAFETY: plain FFI.
+        let now = unsafe { GetClipboardSequenceNumber() };
+        let (seen, _) = self.clipboard_seen.get();
+        if now != seen {
+            self.clipboard_seen.set((now, Some(Instant::now())));
+        }
+    }
+
+    /// How long ago the clipboard last changed, if it has since the Reader
+    /// was made.
+    fn copied_ago(&self) -> Option<Duration> {
+        self.watch_clipboard();
+        self.clipboard_seen.get().1.map(|at| at.elapsed())
     }
 
     /// The focused window's selection: UI Automation, else (with a copy
     /// key) a copy through the clipboard.
     pub fn selection(&self, copy_key: Option<&str>) -> Result<Found, String> {
+        let answer = self.focused_selection();
+        self.decide(answer, copy_key)
+    }
+
+    /// What a key reads, given what UI Automation answered.
+    fn decide(
+        &self,
+        answer: Result<Option<Found>, String>,
+        copy_key: Option<&str>,
+    ) -> Result<Found, String> {
         // An element with a TextPattern answers for the selection, empty
         // or not: an app that speaks UI Automation is not sent a key.
         // A UI Automation call that fails (a hung app timing out) is an
         // error, not a reason to send that app a key; only UI Automation
         // missing altogether falls back to the copy.
-        match self.focused_selection() {
+        match answer {
+            Ok(Some(found))
+                if crate::actions::terminal_copy_counts(
+                    &found.how,
+                    &found.text,
+                    self.copied_ago(),
+                ) =>
+            {
+                let ago = self.copied_ago().unwrap_or_default().as_millis();
+                return Ok(Found {
+                    text: self.clipboard()?,
+                    how: format!("{} empty; a copy {ago} ms ago", found.how),
+                });
+            }
             Ok(Some(found)) => return Ok(found),
             Ok(None) => {}
             Err(e) if self.automation.is_some() => {
@@ -200,6 +263,39 @@ impl Reader {
         Ok(None)
     }
 
+    /// The element of `hwnd`'s tree a key would find were it focused: its
+    /// terminal if it has one (a tab's title is a TextPattern too), else
+    /// the first with a TextPattern; and its selection, empty or not.
+    fn window_pattern(&self, hwnd: isize) -> Result<Option<Found>, String> {
+        let automation = self.automation()?;
+        // SAFETY: as above.
+        unsafe {
+            let root = automation
+                .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut _))
+                .map_err(|e| e.to_string())?;
+            let all = root
+                .FindAll(
+                    TreeScope_Subtree,
+                    &automation
+                        .CreateTrueCondition()
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            let mut first = None;
+            for i in 0..all.Length().unwrap_or(0) {
+                if let Ok(element) = all.GetElement(i)
+                    && let Some(found) = selection_of(&element)
+                {
+                    if crate::actions::is_terminal(&found.how) {
+                        return Ok(Some(found));
+                    }
+                    first.get_or_insert(found);
+                }
+            }
+            Ok(first)
+        }
+    }
+
     /// Which elements of `hwnd`'s tree have a TextPattern: their count and
     /// the first one's `FRAMEWORK/CLASS`. Reads no text.
     pub fn probe(&self, hwnd: isize) -> Result<(usize, String), String> {
@@ -268,6 +364,11 @@ impl Reader {
         let clipboard = Clipboard::open(self.owner)?;
         let text = clipboard.text();
         clipboard.restore(&saved);
+        drop(clipboard);
+        // Our own copy and restore are not a copy the person made.
+        // SAFETY: plain FFI.
+        self.clipboard_seen
+            .set((unsafe { GetClipboardSequenceNumber() }, None));
         Ok(text)
     }
 
@@ -506,13 +607,14 @@ fn global_bytes(format: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// `pocket-speak selection [--window HWND [--probe]]`: prints how the
+/// `pocket-speak selection [--window HWND [--probe | --key SECS]]`: prints how the
 /// selection was found and its length, then the text; with --probe, only
 /// which elements of the window have a TextPattern, and no text. Without --window it reads the
 /// focused window's selection by UI Automation only, never by a copy.
 pub fn command(args: Vec<String>) -> Result<(), String> {
     let mut window = None;
     let mut probe = false;
+    let mut key = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -525,6 +627,10 @@ pub fn command(args: Vec<String>) -> Result<(), String> {
                 window = Some(parsed.map_err(|e| format!("--window: {e}"))?);
             }
             "--probe" => probe = true,
+            "--key" => {
+                let value = args.next().ok_or("--key needs seconds")?;
+                key = Some(value.parse::<u64>().map_err(|e| format!("--key: {e}"))?);
+            }
             other => return Err(format!("unknown selection argument {other:?}")),
         }
     }
@@ -537,6 +643,21 @@ pub fn command(args: Vec<String>) -> Result<(), String> {
             "textpattern elements: {count} | first: {first} | {} ms",
             started.elapsed().as_millis()
         );
+        return Ok(());
+    }
+    if let Some(seconds) = key {
+        // As a key would, with --window's first TextPattern standing in for
+        // the focused element; the clipboard is watched for SECONDS first,
+        // as the tray's worker watches it. Never copies.
+        let hwnd = window.ok_or("--key needs --window")?;
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            reader.watch_clipboard();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let found = reader.decide(reader.window_pattern(hwnd), None)?;
+        println!("{} | {} chars", found.how, found.text.chars().count());
+        println!("{}", found.text);
         return Ok(());
     }
     let found = match window {

@@ -386,3 +386,31 @@ tray's window, not pressed.
   and the icon's retry when the taskbar is not ready at logon (unrun).
 - A reviewer's findings fixed after the runs above and re-run only through
   the scratch tray test: see the commit body.
+
+### Windows Terminal and a program's own selection (2026-12-12)
+
+The tray said "the selection is empty" for text selected in Windows Terminal
+(effatha's tray.log: `0 chars via uia XAML/TermControl`, five presses).
+Windows Terminal's own selection reads fine through UI Automation (RAN: a WT
+window of our own, a range selected through its TextPattern, read back whole).
+The tab most likely ran Claude Code with `"tui": "fullscreen"` (READ:
+effatha's settings), which captures the mouse and draws its own selection, so
+the terminal truly has none; Claude Code copies such a selection when the
+mouse is let go (`copyOnSelect`, from its docs; the default was not
+established). Now a terminal whose answer is empty reads the clipboard if it
+changed in the last 15 s (the tray's worker watches the sequence number every
+200 ms; our own copy fallback does not count), and sends no key: with no
+selection of its own, Windows Terminal passes a copy key on to the program as
+input (its documented behaviour; not run, the maintainer was at the machine).
+`selection --window HWND --key SECS` answers as F10 would for a window that is
+not focused (RAN on effatha, a WT window of our own: a copy 2 s into the
+watch was read; no copy gave 0 chars; a WT selection was read as the
+selection even with a newer copy).
+
+**Not established:** that the maintainer's failing tab was Claude Code's
+fullscreen view; Claude Code's `copyOnSelect` default; a physical F10 in
+Windows Terminal with the fix (it was not deployed by this lane: the deploy
+was refused by the session's permission check, and is left to the lead).
+The same gap exists on Linux: Claude Code's fullscreen selection is not the
+primary selection, so F10 there reads whatever was last selected elsewhere;
+Shift+F10 reads its copy.

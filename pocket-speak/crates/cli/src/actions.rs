@@ -123,6 +123,27 @@ pub trait Desk {
     fn open_folder(&mut self, path: &std::path::Path);
 }
 
+/// How recent a copy must be to stand in for a terminal's selection.
+pub const RECENT_COPY: Duration = Duration::from_secs(15);
+
+/// Whether a terminal's empty answer should be read from the clipboard
+/// instead. A program in a terminal can draw a selection of its own that
+/// the terminal knows nothing of (Claude Code's fullscreen view, tmux or vim
+/// with the mouse on): Windows Terminal then truly has no selection and
+/// says so through UI Automation, while the program copies the selection
+/// itself when the mouse is let go (Claude Code's `copyOnSelect`). So a
+/// terminal with nothing selected, and a copy made in the last
+/// [`RECENT_COPY`], reads that copy. No key is sent: with no selection of
+/// its own the terminal would pass a copy key on to the program.
+pub fn terminal_copy_counts(how: &str, text: &str, copied_ago: Option<Duration>) -> bool {
+    text.trim().is_empty() && is_terminal(how) && copied_ago.is_some_and(|ago| ago <= RECENT_COPY)
+}
+
+/// Whether a selection answer (`uia FRAMEWORK/CLASS`) came from a terminal.
+pub fn is_terminal(how: &str) -> bool {
+    how.ends_with("/TermControl")
+}
+
 /// How long a read waits for the reader to come up (it loads the model
 /// before it listens).
 const READER_WAIT: Duration = Duration::from_secs(20);
@@ -225,6 +246,12 @@ fn read(kit: &Kit, desk: &mut dyn Desk, source: Source, started: std::time::Inst
     if text.trim().is_empty() {
         let why = match source {
             Source::Claude => "No Claude reply saved yet.".to_string(),
+            Source::Selection if is_terminal(&how) => {
+                "The terminal has nothing selected, and nothing was copied in the last \
+                 15 s. A program's own selection (Claude Code's fullscreen view) is read \
+                 from its copy: turn on its copy on select."
+                    .to_string()
+            }
             other => format!("The {} is empty.", other.name()),
         };
         desk.note("Nothing to read", &why);

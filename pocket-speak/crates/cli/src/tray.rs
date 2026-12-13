@@ -382,6 +382,7 @@ fn worker_loop(kit: Kit, inbox: Receiver<Action>, to_ui: Sender<ToUi>) {
         to_ui,
     };
     loop {
+        desk.reader.watch_clipboard();
         match inbox.recv_timeout(Duration::from_millis(200)) {
             Ok(action) => {
                 crate::log(&format!("pocket-speak: tray: {action:?}"));

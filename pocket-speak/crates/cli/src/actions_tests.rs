@@ -103,3 +103,24 @@ fn nothing_selected_is_a_note_not_a_read() {
     );
     let _ = std::fs::remove_dir_all(&kit.root);
 }
+
+#[test]
+fn a_terminal_with_nothing_selected_reads_a_recent_copy() {
+    use super::terminal_copy_counts;
+    use std::time::Duration;
+    let wt = "uia XAML/TermControl";
+    let secs = |s| Some(Duration::from_secs(s));
+    // Windows Terminal, nothing selected, a copy 2 s ago: Claude Code copied it.
+    assert!(terminal_copy_counts(wt, "", secs(2)));
+    // An old copy, or none since the tray started, is not the selection.
+    assert!(!terminal_copy_counts(wt, "", secs(60)));
+    assert!(!terminal_copy_counts(wt, "", None));
+    // A selection the terminal has is read as it is.
+    assert!(!terminal_copy_counts(wt, "bravo", secs(2)));
+    // Other apps' empty answers mean nothing is selected.
+    assert!(!terminal_copy_counts(
+        "uia Win32/RichEditD2DPT",
+        "",
+        secs(2)
+    ));
+}
