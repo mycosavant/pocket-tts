@@ -377,3 +377,17 @@ fn a_device_lost_in_the_pause_before_a_chunk_replays_that_chunk() {
     assert_eq!(ones, 1, "the first chunk was replayed");
     assert_eq!(heard.last().copied(), Some((2 * CHUNK) as f32));
 }
+
+#[test]
+fn the_null_output_takes_a_read_at_real_time_and_plays_nothing() {
+    let mut player = Player::with_output(Box::new(super::NullOutput), RATE, FAST).expect("opens");
+    let started = Instant::now();
+    // 0.3 s of audio at 24 kHz.
+    player.push(&vec![0.25; 7_200]).unwrap();
+    player.finish().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+}

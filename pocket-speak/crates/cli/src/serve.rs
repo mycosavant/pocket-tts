@@ -1,4 +1,5 @@
-//! `pocket-speak serve`: one long-running reader, fed text over a Unix socket.
+//! `pocket-speak serve`: one long-running reader, fed text over a Unix socket
+//! (a named pipe on Windows, see `pipe`).
 //!
 //! A new `pocket-speak` per read loads the model every time (about 0.3 s of
 //! the ~0.4 s before first audio, measured 2026-12-12) and can only cut off
@@ -24,8 +25,10 @@
 //! so an idle desk does not hold the model's memory.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -51,6 +54,8 @@ pub struct ServeOptions {
     pub quantize: bool,
     pub max_queue: usize,
     pub on_error: Option<String>,
+    /// Where diagnostics go, capped at `caplog::LOG_MAX`; None: stderr.
+    pub log: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,15 +163,23 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or("--socket needs a directory")?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
         .create(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     // One server per socket: the lock is held for the life of the process.
+    // Not truncated: on Windows truncating a file another process has locked
+    // fails, and the loser of a race must see the lock, not an error.
     let lock_path = options.socket.with_extension("lock");
-    let lock =
-        std::fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     if lock.try_lock().is_err() {
         // Not an error: two clients raced to start one, and the other won.
         return Ok(());
@@ -196,20 +209,8 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         Err(_) => return Err("the reader thread died while loading".into()),
     }
 
-    let socket = &shared.options.socket;
-    let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
-    let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    listen(&shared)?;
     write_state(&shared, &shared.inner.lock().unwrap());
-
-    std::thread::spawn({
-        let shared = shared.clone();
-        move || {
-            for stream in listener.incoming().flatten() {
-                let _ = handle(&shared, stream);
-            }
-        }
-    });
     if reader.join().is_err() {
         // A panic mid-read would leave the state saying "speaking" for good.
         let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,11 +224,81 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn handle(shared: &Shared, mut stream: UnixStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+/// Binds the socket and answers it on a thread, one request at a time: each
+/// read times out in 5 s, so a client that stalls cannot hold the rest up.
+#[cfg(unix)]
+fn listen(shared: &Arc<Shared>) -> Result<(), String> {
+    let socket = &shared.options.socket;
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    std::thread::spawn({
+        let shared = shared.clone();
+        move || {
+            for stream in listener.incoming().flatten() {
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .is_ok()
+                {
+                    let _ = handle(&shared, stream);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Binds the pipe and answers each client on its own thread: a pipe read has
+/// no timeout, so a stalled client may only hold up its own thread.
+#[cfg(windows)]
+fn listen(shared: &Arc<Shared>) -> Result<(), String> {
+    let socket = &shared.options.socket;
+    let mut listener = crate::pipe::Listener::bind(socket)
+        .map_err(|e| format!("{}: {e}", crate::pipe::pipe_name(socket)))?;
+    std::thread::spawn({
+        let shared = shared.clone();
+        move || {
+            loop {
+                match listener.accept() {
+                    Ok(connection) => {
+                        let shared = shared.clone();
+                        std::thread::spawn(move || handle(&shared, connection));
+                    }
+                    Err(e) => {
+                        log(&format!("pocket-speak: pipe: {e}"));
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Reads one request: the header line, then the body. A header with
+/// `length=N` is followed by N bytes of body (a Windows pipe cannot be
+/// half-closed to mark the end); without one the body runs to the end of
+/// the stream. At most `MAX_REQUEST` bytes in all.
+pub(crate) fn read_request(stream: impl Read) -> std::io::Result<String> {
+    let mut reader = BufReader::new(stream.take(MAX_REQUEST));
     let mut request = Vec::new();
-    (&mut stream).take(MAX_REQUEST).read_to_end(&mut request)?;
-    let request = String::from_utf8_lossy(&request);
+    reader.read_until(b'\n', &mut request)?;
+    let length = String::from_utf8_lossy(&request)
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("length=")?.parse::<u64>().ok());
+    match length {
+        Some(length) => {
+            reader.take(length).read_to_end(&mut request)?;
+        }
+        None => {
+            reader.read_to_end(&mut request)?;
+        }
+    }
+    Ok(String::from_utf8_lossy(&request).into_owned())
+}
+
+fn handle(shared: &Shared, mut stream: impl Read + Write) -> std::io::Result<()> {
+    let request = read_request(&mut stream)?;
     let (header, body) = request.split_once('\n').unwrap_or((&request, ""));
     let reply = respond(shared, header, body);
     stream.write_all(reply.as_bytes())?;
@@ -382,8 +453,7 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
             let e = error.to_string();
             inner.last_error = Some(e.clone());
             if let Some(command) = &options.on_error {
-                let _ = std::process::Command::new("sh")
-                    .args(["-c", &format!("{command} \"$1\""), "sh", &e])
+                let _ = on_error_command(command, &e)
                     .stdin(std::process::Stdio::null())
                     .spawn()
                     .map(|mut child| std::thread::spawn(move || child.wait()));
@@ -391,6 +461,29 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
         }
         write_state(&shared, &inner);
     }
+}
+
+/// `COMMAND "message"` through `sh`.
+#[cfg(unix)]
+fn on_error_command(command: &str, message: &str) -> std::process::Command {
+    let mut sh = std::process::Command::new("sh");
+    sh.args(["-c", &format!("{command} \"$1\""), "sh", message]);
+    sh
+}
+
+/// `COMMAND` through `cmd /C`, as written, with the message in
+/// `POCKET_SPEAK_ERROR`: cmd has no quoting a message could not break out
+/// of. No console window: the reader runs hidden.
+#[cfg(windows)]
+fn on_error_command(command: &str, message: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.arg("/C")
+        .raw_arg(command)
+        .env("POCKET_SPEAK_ERROR", message)
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 fn model_dir_for(options: &ServeOptions, model: &str) -> PathBuf {
@@ -555,6 +648,7 @@ pub enum ClientError {
 }
 
 /// Sends one request and returns the reply line.
+#[cfg(unix)]
 pub fn request(
     socket: &Path,
     header: &str,
@@ -592,10 +686,45 @@ pub fn request(
     Ok(reply.trim_end().to_string())
 }
 
+/// Sends one request and returns the reply line. The header carries the
+/// body's length, since the pipe cannot be half-closed.
+#[cfg(windows)]
+pub fn request(
+    socket: &Path,
+    header: &str,
+    body: &str,
+    wait: Duration,
+) -> Result<String, ClientError> {
+    let name = crate::pipe::pipe_name(socket);
+    let mut pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
+        crate::pipe::ConnectError::NoServer => ClientError::NoServer,
+        crate::pipe::ConnectError::Other(e) => ClientError::Other(format!("{name}: {e}")),
+    })?;
+    let io = |e: std::io::Error| ClientError::Other(format!("{name}: {e}"));
+    let message = format!("{header} length={}\n{body}", body.len());
+    pipe.write_all(message.as_bytes()).map_err(io)?;
+    let mut reply = String::new();
+    BufReader::new(pipe).read_line(&mut reply).map_err(io)?;
+    Ok(reply.trim_end().to_string())
+}
+
 /// `$XDG_RUNTIME_DIR/pocket-speak/socket`.
+#[cfg(unix)]
 pub fn default_socket() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(|dir| PathBuf::from(dir).join("pocket-speak").join("socket"))
+}
+
+/// `%LOCALAPPDATA%\pocket-speak\run\server.sock`: not a file, but the
+/// address the pipe's name is made from and where the lock file goes.
+#[cfg(windows)]
+pub fn default_socket() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| {
+        PathBuf::from(dir)
+            .join("pocket-speak")
+            .join("run")
+            .join("server.sock")
+    })
 }
 
 #[cfg(test)]

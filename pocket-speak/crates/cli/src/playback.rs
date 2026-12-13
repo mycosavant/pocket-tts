@@ -228,6 +228,65 @@ impl Output for CpalOutput {
     }
 }
 
+/// No device: a thread takes the samples at real time, 48 kHz, and drops
+/// them. For testing everything around playback on a machine whose speakers
+/// must stay quiet; a read takes as long as it would aloud.
+pub struct NullOutput;
+
+struct NullStream {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for NullStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Output for NullOutput {
+    fn open(&mut self, mut feed: Feed) -> Result<(Box<dyn Any>, u32), String> {
+        const RATE: u32 = 48_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        std::thread::spawn(move || {
+            while !halt.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+                feed.shared.mark_ok();
+                for _ in 0..RATE / 100 {
+                    feed.next_sample();
+                }
+            }
+        });
+        Ok((Box::new(NullStream { stop }), RATE))
+    }
+}
+
+/// The device a read would play on, and its format, for `pocket-speak
+/// device`. Opens no stream: nothing is heard, and nothing about the device
+/// changes.
+pub fn describe_default_output() -> Result<String, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or("no default audio output device")?;
+    let name = device
+        .description()
+        .map(|d| d.to_string())
+        .unwrap_or_else(|e| format!("(no name: {e})"));
+    let config = device
+        .default_output_config()
+        .map(|c| {
+            format!(
+                "{} Hz, {} channels, {:?}",
+                c.sample_rate(),
+                c.channels(),
+                c.sample_format()
+            )
+        })
+        .unwrap_or_else(|e| format!("(no config: {e})"));
+    Ok(format!("{:?}: {name}: {config}", host.id()))
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -336,8 +395,14 @@ pub struct Player {
 
 impl Player {
     /// The default output device.
+    /// With `POCKET_SPEAK_OUTPUT=null`, a [`NullOutput`] instead: no device
+    /// is opened and nothing is heard.
     pub fn open(source_rate: u32) -> Result<Self, String> {
-        Self::with_output(Box::new(CpalOutput), source_rate, Timing::DEFAULT)
+        let output: Box<dyn Output> = match std::env::var("POCKET_SPEAK_OUTPUT").as_deref() {
+            Ok("null") => Box::new(NullOutput),
+            _ => Box::new(CpalOutput),
+        };
+        Self::with_output(output, source_rate, Timing::DEFAULT)
     }
 
     pub fn with_output(

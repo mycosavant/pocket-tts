@@ -1,11 +1,14 @@
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use super::handle;
 use super::{
-    Accepted, ClientError, Inner, Item, Mode, Queue, ServeOptions, Shared, decode, encode, handle,
-    request, respond,
+    Accepted, ClientError, Inner, Item, Mode, Queue, ServeOptions, Shared, decode, encode,
+    read_request, request, respond,
 };
 
 fn item(text: &str) -> Item {
@@ -129,6 +132,7 @@ fn shared(dir: &std::path::Path) -> Shared {
             quantize: true,
             max_queue: 3,
             on_error: None,
+            log: None,
         },
     }
 }
@@ -192,6 +196,7 @@ fn the_snippet_and_error_are_escaped_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_client_talks_to_a_listener_and_reports_none() {
     let dir = scratch("client");
@@ -224,6 +229,65 @@ fn a_client_talks_to_a_listener_and_reports_none() {
     assert_eq!(inner.queue.waiting[0].text, "Hi.");
     drop(inner);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same exchange over the Windows pipe, through the server's own
+/// listener: a request with `length=`, a reply read back, and exit 3's
+/// "no server" before the pipe exists.
+#[cfg(windows)]
+#[test]
+fn a_client_talks_to_the_pipe_and_reports_none() {
+    let dir = scratch("pipe");
+    let shared = std::sync::Arc::new(shared(&dir));
+    let socket = dir.join("socket");
+    assert!(matches!(
+        request(&socket, "status", "", Duration::ZERO),
+        Err(ClientError::NoServer)
+    ));
+    super::listen(&shared).unwrap();
+    let body = "Hi, \u{e9}t\u{e9}.\nTwo lines.";
+    let reply = request(&socket, "say mode=queue source=a%20b", body, Duration::ZERO)
+        .ok()
+        .unwrap();
+    assert_eq!(reply, "ok playing");
+    {
+        let inner = shared.inner.lock().unwrap();
+        assert_eq!(inner.queue.waiting[0].source, "a b");
+        assert_eq!(inner.queue.waiting[0].text, body);
+    }
+    // Several at once: each gets its own instance of the pipe.
+    let clients: Vec<_> = (0..8)
+        .map(|_| {
+            let socket = socket.clone();
+            std::thread::spawn(move || request(&socket, "status", "", Duration::ZERO).ok())
+        })
+        .collect();
+    for client in clients {
+        let reply = client.join().unwrap().expect("a reply");
+        assert!(reply.starts_with("ok {"), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_length_ends_the_body_without_the_end_of_the_stream() {
+    // What follows the declared length is not read: a pipe client cannot
+    // close its side, so the server must not wait for it.
+    let request = read_request(&b"say length=5 source=x\nhello and more"[..]).unwrap();
+    assert_eq!(request, "say length=5 source=x\nhello");
+}
+
+#[test]
+fn without_a_length_the_body_runs_to_the_end() {
+    let request = read_request(&b"say source=x\nhello\nthere"[..]).unwrap();
+    assert_eq!(request, "say source=x\nhello\nthere");
+    assert_eq!(read_request(&b"status"[..]).unwrap(), "status");
+}
+
+#[test]
+fn a_length_counts_bytes_not_characters() {
+    let request = read_request("say length=4\n\u{e9}\u{e9}xyz".as_bytes()).unwrap();
+    assert_eq!(request, "say length=4\n\u{e9}\u{e9}");
 }
 
 #[test]

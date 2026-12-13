@@ -5,9 +5,11 @@ macro_rules! log_fmt {
     ($($arg:tt)*) => { $crate::log(&format!($($arg)*)) };
 }
 
+mod caplog;
 mod install;
+#[cfg(windows)]
+mod pipe;
 mod playback;
-#[cfg(unix)]
 mod serve;
 
 use std::io::Read;
@@ -26,11 +28,13 @@ usage: pocket-speak [options] < text
        pocket-speak install [--model NAME] [--model-dir DIR] [--voice NAME ...]
        pocket-speak models
        pocket-speak serve [--socket PATH] [--state PATH] [--idle-exit SECS]
-                          [--max-queue N] [--on-error COMMAND] [--model NAME]
-                          [--model-dir DIR] [--voice NAME] [--threads N] [--float]
+                          [--max-queue N] [--on-error COMMAND] [--log PATH]
+                          [--model NAME] [--model-dir DIR] [--voice NAME]
+                          [--threads N] [--float]
        pocket-speak say [--socket PATH] [--queue] [--source NAME] [--voice NAME]
                         [--model NAME] [--plain] [--id ID] [--wait MS] < text
        pocket-speak stop|skip|status|quit [--socket PATH]
+       pocket-speak device
 
 Reads text on stdin and plays it. With --out, writes a WAV instead.
 `install` fetches a model and its voices (all of them unless --voice is
@@ -55,12 +59,17 @@ given); `models` lists the models on offer and their languages.
                       exit without loading the model
 
 `serve` keeps the model loaded and reads what `say` sends it, over a Unix
-socket ($XDG_RUNTIME_DIR/pocket-speak/socket unless --socket). `say` cuts off
+socket ($XDG_RUNTIME_DIR/pocket-speak/socket unless --socket; on Windows a
+named pipe named after %LOCALAPPDATA%\\pocket-speak\\run\\server.sock or
+--socket). `--log` sends its diagnostics to PATH, capped at 64 KiB; with
+`--on-error` on Windows, the message is in %POCKET_SPEAK_ERROR%. `say` cuts off
 what is playing unless --queue, which waits its turn (at most --max-queue,
 default 3, wait). `stop` ends the read and empties the queue; `skip` ends the
 read. `status` prints the server's state as JSON. These exit 3 when no server
 is running or it is exiting; `say --wait MS` waits that long for one to
 come up. `say --id` names the text for the duplicate check.
+
+`device` prints the default output device and its format, without opening it.
 ";
 
 struct Options {
@@ -210,6 +219,8 @@ fn main() -> ExitCode {
     } else if args.first().map(String::as_str) == Some("models") {
         println!("{}", install::list());
         Ok(())
+    } else if args.first().map(String::as_str) == Some("device") {
+        playback::describe_default_output().map(|line| println!("{line}"))
     } else if let Some(verb @ ("serve" | "say" | "stop" | "skip" | "status" | "quit")) =
         args.first().map(String::as_str)
     {
@@ -231,28 +242,37 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
-fn server_command(_verb: &str, _args: Vec<String>) -> ExitCode {
-    log_fmt!("pocket-speak: the server needs Unix sockets");
-    ExitCode::FAILURE
-}
-
-#[cfg(unix)]
 fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
     if verb != "serve" {
         return client(verb, args);
     }
-    match serve_args(args).map(serve::serve) {
-        Ok(Ok(())) => ExitCode::SUCCESS,
-        Ok(Err(message)) => {
+    let options = match serve_args(args) {
+        Ok(options) => options,
+        Err(message) => return usage_error(&message),
+    };
+    if let Some(path) = &options.log {
+        match std::fs::File::create(path) {
+            Ok(file) => {
+                let _ = LOG_FILE.set(std::sync::Mutex::new(caplog::Capped::new(
+                    file,
+                    caplog::LOG_MAX,
+                )));
+            }
+            Err(e) => {
+                log_fmt!("pocket-speak: {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match serve::serve(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
             log_fmt!("pocket-speak: {message}");
             ExitCode::FAILURE
         }
-        Err(message) => usage_error(&message),
     }
 }
 
-#[cfg(unix)]
 fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
     let mut options = serve::ServeOptions {
         socket: serve::default_socket().unwrap_or_default(),
@@ -265,6 +285,7 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
         quantize: true,
         max_queue: 3,
         on_error: None,
+        log: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -284,6 +305,7 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
                     .map_err(|e| format!("--max-queue: {e}"))?
             }
             "--on-error" => options.on_error = Some(value("--on-error")?),
+            "--log" => options.log = Some(PathBuf::from(value("--log")?)),
             "--model" => options.model = value("--model")?,
             "--model-dir" => options.model_dir = Some(PathBuf::from(value("--model-dir")?)),
             "--voice" => options.voice = Some(value("--voice")?),
@@ -297,14 +319,13 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
         }
     }
     if options.socket.as_os_str().is_empty() {
-        return Err("--socket is needed when XDG_RUNTIME_DIR is unset".into());
+        return Err(NO_SOCKET.into());
     }
     Ok(options)
 }
 
 /// `say`, `stop`, `skip`, `status`, `quit`: one request to a running server.
 /// Exits 3 when there is none.
-#[cfg(unix)]
 fn client(verb: &str, args: Vec<String>) -> ExitCode {
     let mut socket = serve::default_socket();
     let mut header = verb.to_string();
@@ -337,7 +358,7 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
         }
     }
     let Some(socket) = socket else {
-        return usage_error("--socket is needed when XDG_RUNTIME_DIR is unset");
+        return usage_error(NO_SOCKET);
     };
     let mut body = String::new();
     if verb == "say"
@@ -380,6 +401,12 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
         }
     }
 }
+
+const NO_SOCKET: &str = if cfg!(windows) {
+    "--socket is needed when LOCALAPPDATA is unset"
+} else {
+    "--socket is needed when XDG_RUNTIME_DIR is unset"
+};
 
 fn usage_error(message: &str) -> ExitCode {
     if !message.is_empty() {
@@ -527,10 +554,20 @@ impl From<String> for ReadError {
     }
 }
 
-/// Prints a line on stderr, and never panics: the server outlives whatever
-/// started it, and a closed stderr must not take a read down with it.
+/// `serve --log`: where [`log`] writes instead of stderr.
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<caplog::Capped<std::fs::File>>> =
+    std::sync::OnceLock::new();
+
+/// Prints a line on stderr, or to `serve --log`'s capped file, and never
+/// panics: the server outlives whatever started it, and a closed stderr must
+/// not take a read down with it.
 pub fn log(line: &str) {
     use std::io::Write;
+    if let Some(file) = LOG_FILE.get() {
+        let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = file.line(line);
+        return;
+    }
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 

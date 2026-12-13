@@ -1,0 +1,26 @@
+# English voices for speak.ps1 voice list (a copy of omamod hypha.tts voices.tsv), from the
+# pocket-tts Android app's VoiceCatalog.kt. pocket-speak install fetches each
+# one and checks it against the sha256 pinned in its models.json.
+# Featured first: the original Les Miserables set, then A-Z.
+# id	name	accent	group
+alba	Alba	British	featured
+marius	Marius	American	featured
+javert	Javert	American	featured
+jean	Jean	American	featured
+fantine	Fantine	British	featured
+cosette	Cosette	American	featured
+eponine	Eponine	British	featured
+azelma	Azelma	British	featured
+anna	Anna	British	more
+bill_boerst	Bill Boerst	American	more
+caro_davy	Caro Davy	American	more
+charles	Charles	British	more
+eve	Eve	British	more
+george	George	British	more
+jane	Jane	British	more
+mary	Mary	British	more
+michael	Michael	British	more
+paul	Paul	British	more
+peter_yearsley	Peter Yearsley	American	more
+stuart_bell	Stuart Bell	American	more
+vera	Vera	British	more
