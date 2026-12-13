@@ -420,7 +420,8 @@ Windows Terminal with the fix (it was not deployed by this lane: the deploy
 was refused by the session's permission check, and is left to the lead).
 The same gap exists on Linux: Claude Code's fullscreen selection is not the
 primary selection, so F10 there reads whatever was last selected elsewhere;
-Shift+F10 reads its copy.
+Shift+F10 reads its copy. (This said so until 2026-12-12; closed by
+`fix/linux-selection`, below.)
 
 ## One program on Linux (branch `feat/linux`, 2026-12-12)
 
@@ -473,7 +474,9 @@ waits for its own.
   `"error":"the reader exited mid-read"`, and the bar runs `status` every 5 s
   while it shows a read.
 - **The selection** is Wayland's primary selection (`wl-paste --primary`),
-  the clipboard the regular one, both `--type text`, each with a 2 s limit
+  or since 2026-12-12 the clipboard when it changed after the primary
+  selection and in the last 15 s (next section); the clipboard is the
+  regular one, all `--type text`, each with a 2 s limit
   and a 4 MiB cap. Notes: a confirmation (auto-speak on) on `omarchy-osd`,
   the rest through `notify-send`, and always on stderr; `notes=off` keeps
   only stderr. A command's own log (each key's source, length and timing)
@@ -548,3 +551,77 @@ waits for its own.
   temp directory with predictable names.
 - Keys pressed on the desk and the bar's buttons clicked: the switch was
   checked by running the commands the keys and the bar run, not by pressing.
+
+## A program's own selection on Linux (branch `fix/linux-selection`, 2026-12-12)
+
+**Symptom** (TOLD, then RAN): on hypha F10 found nothing every time.
+`cli.log` had seven presses, each `0 chars via primary selection`; the
+primary selection held nothing at all; the focused window was a ghostty
+attached through `warp-session` to a Claude Code session.
+
+**Cause.** Claude Code 2.1.346 turns on mouse reporting and the alternate
+screen at start (RAN: `\e[?1000h ?1002h ?1003h ?1006h ?1049h` from a fresh
+`claude` in a pty), so a drag is the program's, not the terminal's: the
+terminal selects nothing and never sets the primary selection. Claude Code
+copies its own selection with OSC 52 to the clipboard (RAN: after a mouse
+drag sent to it in a pty, `\e]52;c;`; its status line says "sent 84 chars
+via OSC 52"). The old bash `hypha-speak` read `wl-paste --primary` too
+(READ, the plugin's history), so this never worked in such a session.
+Elsewhere: ghostty's `copy-on-select` defaults to `primary` (RAN `ghostty
++show-config --default`), and Warp writes the primary selection on select
+(`system.linux_selection_clipboard`, default on; READ).
+
+**Fix** (`watch.rs`). The resident reader (`serve --watch-selections DIR`,
+passed by `reader::serve_args`) runs `wl-paste --primary --watch` and
+`wl-paste --watch`, and writes the time of each change to
+`primary.changed` / `clipboard.changed` in the run directory. `read
+selection` takes the clipboard when it changed after the primary selection
+and within `actions::RECENT_COPY` (15 s, the Windows tray's window), logged
+as `via clipboard (recent copy)`; otherwise the primary selection. The
+first event of each watch (what was already there) is not a change; a
+change to nothing or to something marked sensitive removes the mark. With
+no reader running nothing is watched: the primary selection is read and,
+if it is empty, the reader is started without waiting, so later copies
+are seen for as long as it runs (`idle_exit` ends that). A reader that
+holds the lock without watching (an older binary, one started by hand)
+leaves no `watching` file in the run directory, and the press logs so; a
+clipboard that cannot be read falls back to the primary selection. Marks
+are written aside and renamed in. Children are killed when the server returns and get SIGTERM from the
+kernel (`PR_SET_PDEATHSIG`) if it dies; one that ends is restarted after
+2 s, doubling to 5 min, and three failures in a row are logged, then none
+until it recovers.
+
+**Run** (on a headless sway of our own, `WLR_BACKENDS=headless`, so the
+maintainer's selections were never touched; foot stood in for ghostty,
+whose GTK build took no events from a virtual pointer there; a small
+`zwlr_virtual_pointer_v1` client dragged; a `--home` kit, output null):
+- nothing selected, no reader: `0 chars via primary selection`, and the
+  reader started with both watchers;
+- a drag in a plain foot: `18 chars via primary selection`;
+- a drag in Claude Code in foot: `84 chars via clipboard (recent copy)`;
+- that copy, then a drag in a plain foot 5 s later: `20 chars via primary
+  selection`;
+- a copy in Claude Code read 16 s later: `20 chars via primary selection`;
+- `quit`: both `wl-paste` children gone; `kill -9` of the reader: both gone
+  (and, calibrating, both left behind under pid 1 with the parent-death
+  signal removed);
+- the compositor killed: each watcher logged three failures (2, 4, 8 s)
+  and went quiet; a new compositor on the same socket was watched again
+  within 40 s.
+
+Unit tests (`watch_tests.rs`) each failed once against a deliberately
+broken watcher: no first-event skip, the recency test reversed, no kill on
+drop, no pause before a restart, a sensitive copy counted.
+
+**Not established:** a physical F10 on hypha in a real ghostty with Claude
+Code; tmux or vim with the mouse on, which copy their own way. **Known
+limits:** a password copied from a manager that does not mark it sensitive
+(`x-kde-passwordManagerHint`; KeePassXC does, others not checked) in the 15
+s before F10 is read aloud, even with text in the primary selection: the
+Windows rule asks also that a terminal be focused with nothing selected,
+which this does not (no focused-window check on Linux). And a clipboard
+keeper that copies again by itself counts as a copy: `hypha.clipboard` seems to put its last entry back when the clipboard
+empties (READ: `Clipboard.qml`'s "persisted echo", not run): closing the
+program that copied would then make F10 read that entry for 15 s unless
+something was selected since.
+

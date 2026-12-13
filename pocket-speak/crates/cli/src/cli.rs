@@ -11,8 +11,10 @@
 //!   (downloading the voice first if needed) and play a sample.
 //! - `version`, `doctor`, and `phone [--dry-run] [FILE]` (Linux).
 //!
-//! On Linux the selection is Wayland's primary selection and the clipboard
-//! the regular one, both through `wl-paste`; notes go to `omarchy-osd` for
+//! On Linux the selection is Wayland's primary selection, or the clipboard
+//! when it changed after the primary selection and in the last 15 s (a
+//! program's own selection, see `watch`), and the clipboard is the regular
+//! one, all through `wl-paste`; notes go to `omarchy-osd` for
 //! a confirmation and `notify-send` for the rest (`notes=off`: stderr only).
 
 use std::io::Read;
@@ -263,6 +265,9 @@ pub struct CliDesk {
     notes: bool,
     #[cfg(windows)]
     reader: crate::selection::Reader,
+    /// The kit, for its reader's marks of which selection changed last.
+    #[cfg(not(windows))]
+    kit: Kit,
 }
 
 impl CliDesk {
@@ -271,6 +276,8 @@ impl CliDesk {
             notes: kit.config().notes(),
             #[cfg(windows)]
             reader: crate::selection::Reader::new(),
+            #[cfg(not(windows))]
+            kit: kit.clone(),
         }
     }
 }
@@ -282,9 +289,46 @@ impl Desk for CliDesk {
             .selection(copy_key)
             .map(|found| (found.text, found.how))
     }
+    /// The primary selection, unless the clipboard changed after it and in
+    /// the last [`actions::RECENT_COPY`]: a program that draws its own
+    /// selection copies it there (see `watch`). A clipboard that cannot be
+    /// read falls back to the primary selection. With no reader, nothing
+    /// watches, so the primary selection is read and, if empty, the reader
+    /// is started (without waiting) so later copies are seen, for as long
+    /// as it runs (`idle_exit` ends it). A reader that holds the lock but
+    /// does not watch (an older binary, one started by hand) is logged.
     #[cfg(not(windows))]
     fn selection(&mut self, _copy_key: Option<&str>) -> Result<(String, String), String> {
-        wl_paste(&["--primary"]).map(|text| (text, "primary selection".into()))
+        use crate::watch::{self, Which};
+        let dir = self.kit.run_dir();
+        let now = std::time::SystemTime::now();
+        if watch::clipboard_counts(
+            watch::changed_ago(&dir, Which::Primary, now),
+            watch::changed_ago(&dir, Which::Clipboard, now),
+        ) {
+            match wl_paste(&[]) {
+                Ok(text) if !text.trim().is_empty() => {
+                    return Ok((text, "clipboard (recent copy)".into()));
+                }
+                Ok(_) => {}
+                Err(e) => crate::log(&format!("pocket-speak: the recent copy: {e}")),
+            }
+        }
+        let text = wl_paste(&["--primary"])?;
+        if text.trim().is_empty() {
+            if !crate::reader::locked(&self.kit) {
+                match crate::reader::start(&self.kit) {
+                    Ok(_) => crate::log("pocket-speak: started the reader to watch the selections"),
+                    Err(e) => crate::log(&format!("pocket-speak: {e}")),
+                }
+            } else if !watch::watching(&dir) {
+                crate::log(
+                    "pocket-speak: the reader is not watching the selections \
+                     (an older one, or started by hand): `pocket-speak quit` to replace it",
+                );
+            }
+        }
+        Ok((text, "primary selection".into()))
     }
     #[cfg(windows)]
     fn clipboard(&mut self) -> Result<String, String> {
