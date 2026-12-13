@@ -391,6 +391,8 @@ pub struct Player {
     /// How many times a lost device was reopened.
     pub recoveries: u32,
     cancel: Option<Cancel>,
+    /// When the first sample was pushed, for the reader's latency line.
+    first_audio: Option<Instant>,
 }
 
 impl Player {
@@ -434,6 +436,7 @@ impl Player {
             lost_at: 0,
             recoveries: 0,
             cancel: None,
+            first_audio: None,
         })
     }
 
@@ -443,6 +446,11 @@ impl Player {
         self.cancel = Some(cancel);
     }
 
+    /// When the first samples were pushed (silence of zero length is none).
+    pub fn first_audio(&self) -> Option<Instant> {
+        self.first_audio
+    }
+
     /// Marks the start of a chunk: a recovered device replays from here.
     pub fn mark(&mut self) {
         self.marks.push(self.pushed);
@@ -450,6 +458,9 @@ impl Player {
 
     /// Queues samples at the source rate. Waits while the queue is full.
     pub fn push(&mut self, samples: &[f32]) -> Result<(), PlayError> {
+        if self.first_audio.is_none() && !samples.is_empty() {
+            self.first_audio = Some(Instant::now());
+        }
         self.history.extend_from_slice(samples);
         self.pushed += samples.len() as u64;
         self.deliver()?;

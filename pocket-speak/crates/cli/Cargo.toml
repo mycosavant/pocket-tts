@@ -10,6 +10,7 @@ description = "Read text aloud in a Pocket TTS voice"
 cpal = "0.17"
 hound = "3.5"
 pocket-tts-engine = { path = "../engine" }
+serde_json = "1.0"
 sha2 = "0.10"
 ureq = "2.12"
 
@@ -21,4 +22,19 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# UI Automation (COM) for reading the selection.
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
 ] }

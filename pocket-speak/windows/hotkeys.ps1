@@ -1,5 +1,8 @@
 # hotkeys.ps1: the read-aloud keys, as on the Linux desk (Hyprland):
 #
+# Superseded on 2026-12-12 by `pocket-speak tray` (keys, reader, notes) and
+# `pocket-speak hook claude` (the Stop hook); kept in the kit for rollback.
+#
 #   F10                read the selection aloud (or stop)
 #   Shift+F10          read the clipboard aloud
 #   Win+F10            read the last Claude reply aloud (or stop)

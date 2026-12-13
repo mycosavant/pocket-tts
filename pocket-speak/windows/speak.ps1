@@ -1,4 +1,7 @@
 # speak.ps1: read text aloud with pocket-speak, on Windows. The twin of
+#
+# Superseded on 2026-12-12 by `pocket-speak tray` (keys, reader, notes) and
+# `pocket-speak hook claude` (the Stop hook); kept in the kit for rollback.
 # omamod's hypha-speak (Linux); same commands, same config keys.
 #
 #   speak.ps1 [selection|clipboard|claude|claude-auto [FILE [ID]]|stdin]

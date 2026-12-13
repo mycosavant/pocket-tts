@@ -1,4 +1,7 @@
 # claude-save.ps1: Claude Code Stop hook, on Windows. The twin of omamod's
+#
+# Superseded on 2026-12-12 by `pocket-speak tray` (keys, reader, notes) and
+# `pocket-speak hook claude` (the Stop hook); kept in the kit for rollback.
 # hypha-claude-save: saves the reply that just finished to
 # run\claude-last.md (beside speak.ps1) for `speak.ps1 claude`, and reads it
 # aloud right away when auto-speak is on (`speak.ps1 auto`).

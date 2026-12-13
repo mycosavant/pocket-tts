@@ -1,0 +1,290 @@
+//! What the resident reader does when asked, and the keys that ask.
+//!
+//! **The seam for what comes next.** Everything a key or a menu entry can
+//! do is an [`Action`]; [`KEYS`] binds keys to actions, the tray's menu
+//! builds the same actions, and [`perform`] carries one out against a
+//! [`Desk`] (the platform: selection, clipboard, notes). Dictation would be
+//! one more action (say `Dictate`, held on F9 as on the Linux desk), with
+//! audio *input* as a sibling of `playback` (a `capture` module the reader
+//! owns, as it owns the output), and its result handed to the Desk to type
+//! or paste. Nothing here records audio.
+
+use std::time::Duration;
+
+use crate::kit::Kit;
+use crate::serve::{self, ClientError};
+
+/// Windows' `MOD_*` values, so the table reads the same on every platform.
+pub const ALT: u32 = 0x1;
+pub const SHIFT: u32 = 0x4;
+pub const WIN: u32 = 0x8;
+/// Windows' virtual-key code for F10.
+pub const VK_F10: u32 = 0x79;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The focused window's selection.
+    Selection,
+    Clipboard,
+    /// The last Claude reply the hook saved.
+    Claude,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Selection => "selection",
+            Source::Clipboard => "clipboard",
+            Source::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Stop if reading, else read the source.
+    Toggle(Source),
+    Read(Source),
+    Stop,
+    Skip,
+    /// Auto-speak of Claude replies on or off.
+    AutoToggle,
+    /// Auto-speak reads whole replies, or the first paragraph.
+    AutoLengthToggle,
+    /// Switch to this voice id (from voices.tsv) and play a sample.
+    Voice(String),
+    OpenLogs,
+    Quit,
+}
+
+pub struct Key {
+    pub name: &'static str,
+    pub modifiers: u32,
+    pub vk: u32,
+    pub action: Action,
+}
+
+/// The keys, as on the Linux desk (Hyprland's bindings) and hotkeys.ps1.
+/// A key's id with RegisterHotKey is its index plus one.
+pub const KEYS: [Key; 5] = [
+    Key {
+        name: "F10",
+        modifiers: 0,
+        vk: VK_F10,
+        action: Action::Toggle(Source::Selection),
+    },
+    Key {
+        name: "Shift+F10",
+        modifiers: SHIFT,
+        vk: VK_F10,
+        action: Action::Read(Source::Clipboard),
+    },
+    Key {
+        name: "Win+F10",
+        modifiers: WIN,
+        vk: VK_F10,
+        action: Action::Toggle(Source::Claude),
+    },
+    Key {
+        name: "Win+Shift+F10",
+        modifiers: WIN | SHIFT,
+        vk: VK_F10,
+        action: Action::AutoToggle,
+    },
+    Key {
+        name: "Win+Alt+F10",
+        modifiers: WIN | ALT,
+        vk: VK_F10,
+        action: Action::AutoLengthToggle,
+    },
+];
+
+/// The key bound to `action`, for the menu's labels.
+pub fn key_for(action: &Action) -> Option<&'static str> {
+    // A key that toggles a source is the key that reads it.
+    let toggled = match action {
+        Action::Read(source) => Some(Action::Toggle(*source)),
+        _ => None,
+    };
+    KEYS.iter()
+        .find(|k| &k.action == action || Some(&k.action) == toggled.as_ref())
+        .map(|k| k.name)
+}
+
+/// The platform under the actions.
+pub trait Desk {
+    /// The focused window's selected text and how it was got (`uia`,
+    /// `clipboard`); empty when nothing is selected. `copy_key` None: never
+    /// fall back to a copy.
+    fn selection(&mut self, copy_key: Option<&str>) -> Result<(String, String), String>;
+    fn clipboard(&mut self) -> Result<String, String>;
+    /// A note for the person: a tray balloon, a toast.
+    fn note(&mut self, title: &str, body: &str);
+    fn open_folder(&mut self, path: &std::path::Path);
+}
+
+/// How long a read waits for the reader to come up (it loads the model
+/// before it listens).
+const READER_WAIT: Duration = Duration::from_secs(20);
+
+/// Carries out `action`. `Quit` is the caller's.
+pub fn perform(kit: &Kit, desk: &mut dyn Desk, action: &Action) {
+    let started = std::time::Instant::now();
+    match action {
+        Action::Toggle(source) => {
+            if speaking(kit) {
+                request(kit, desk, "stop", "");
+            } else {
+                read(kit, desk, *source, started);
+            }
+        }
+        Action::Read(source) => read(kit, desk, *source, started),
+        Action::Stop => {
+            request(kit, desk, "stop", "");
+        }
+        Action::Skip => {
+            request(kit, desk, "skip", "");
+        }
+        Action::AutoToggle => {
+            let on = !kit.auto();
+            if let Err(e) = kit.set_auto(on) {
+                desk.note("Auto-speak not changed", &e);
+                return;
+            }
+            if !on && speaking(kit) {
+                request(kit, desk, "stop", "");
+            }
+            desk.note(
+                if on {
+                    "Auto-speak on"
+                } else {
+                    "Auto-speak off"
+                },
+                "",
+            );
+        }
+        Action::AutoLengthToggle => {
+            let full = !kit.config().auto_full();
+            if let Err(e) = kit.set("auto_length", if full { "full" } else { "paragraph" }) {
+                desk.note("Auto-speak length not changed", &e);
+                return;
+            }
+            desk.note(
+                if full {
+                    "Auto-speak reads whole replies"
+                } else {
+                    "Auto-speak reads the first paragraph"
+                },
+                "",
+            );
+        }
+        Action::Voice(id) => {
+            let Some((_, name)) = kit.voices().into_iter().find(|(v, _)| v == id) else {
+                desk.note("Unknown voice", &format!("{id} is not in voices.tsv"));
+                return;
+            };
+            if let Err(e) = kit.set("voice", id) {
+                desk.note("Voice not changed", &e);
+                return;
+            }
+            say(kit, desk, "voice", &format!("This is {name}."), started);
+        }
+        Action::OpenLogs => desk.open_folder(&kit.run_dir()),
+        Action::Quit => {}
+    }
+}
+
+fn read(kit: &Kit, desk: &mut dyn Desk, source: Source, started: std::time::Instant) {
+    let config = kit.config();
+    let (text, how) = match source {
+        Source::Selection => match desk.selection(config.copy_key()) {
+            Ok(got) => got,
+            Err(e) => {
+                desk.note("Could not read the selection", &e);
+                return;
+            }
+        },
+        Source::Clipboard => match desk.clipboard() {
+            Ok(text) => (text, "clipboard".into()),
+            Err(e) => {
+                desk.note("Could not read the clipboard", &e);
+                return;
+            }
+        },
+        Source::Claude => (
+            std::fs::read_to_string(kit.last_reply()).unwrap_or_default(),
+            "file".into(),
+        ),
+    };
+    crate::log(&format!(
+        "pocket-speak: {}: {} chars via {how} in {} ms",
+        source.name(),
+        text.chars().count(),
+        started.elapsed().as_millis()
+    ));
+    if text.trim().is_empty() {
+        let why = match source {
+            Source::Claude => "No Claude reply saved yet.".to_string(),
+            other => format!("The {} is empty.", other.name()),
+        };
+        desk.note("Nothing to read", &why);
+        return;
+    }
+    say(kit, desk, source.name(), &text, started);
+}
+
+fn say(kit: &Kit, desk: &mut dyn Desk, source: &str, text: &str, started: std::time::Instant) {
+    let config = kit.config();
+    let mut header = format!(
+        "say source={} model={}",
+        serve::encode(source),
+        serve::encode(&config.model())
+    );
+    if let Some(voice) = config.voice() {
+        header.push_str(&format!(" voice={}", serve::encode(&voice)));
+    }
+    if let Some(reply) = request(kit, desk, &header, text) {
+        crate::log(&format!(
+            "pocket-speak: {source}: {reply} {} ms after the key",
+            started.elapsed().as_millis()
+        ));
+    }
+}
+
+/// One request to the reader; failures become notes.
+fn request(kit: &Kit, desk: &mut dyn Desk, header: &str, body: &str) -> Option<String> {
+    match serve::request(&kit.socket(), header, body, READER_WAIT) {
+        Ok(reply) if reply.starts_with("ok") => Some(reply),
+        Ok(reply) => {
+            desk.note(
+                "Read aloud failed",
+                reply.strip_prefix("err ").unwrap_or(&reply),
+            );
+            None
+        }
+        Err(ClientError::NoServer) => {
+            desk.note("Read aloud failed", "the reader is not running");
+            None
+        }
+        Err(ClientError::Other(e)) => {
+            desk.note("Read aloud failed", &e);
+            None
+        }
+    }
+}
+
+/// Whether the reader is reading or has something waiting.
+pub fn speaking(kit: &Kit) -> bool {
+    match serve::request(&kit.socket(), "status", "", Duration::ZERO) {
+        Ok(reply) => reply
+            .strip_prefix("ok ")
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|state| state.get("state")?.as_str().map(|s| s == "speaking"))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;

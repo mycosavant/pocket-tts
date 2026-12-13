@@ -256,3 +256,133 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
   the maintainer's own window. Which apps take ctrl+insert is from memory.
 - A physical key press reaching the listener, and toasts being seen.
 - That the pipe refuses another local user: only the owner was tried.
+
+## The tray: one resident process on Windows (branch `feat/tray`, 2026-12-12)
+
+The PowerShell kit above was slow and did not reach WSL: each key press
+started a hidden PowerShell (1-5 s before anything happened, RAN from its
+speak.log), the selection key's synthetic ctrl+insert came back empty 3 of 5
+presses, and Claude sessions in WSL had no hook. `pocket-speak tray` replaces
+the keys, the wrapper and the reader with one process, and `pocket-speak hook
+claude` replaces the Stop hook script. The scripts stay in the kit for
+rollback; the binary reads the same files (`config`, `state\autospeak`,
+`voices.tsv`, `run\claude-last.md`) in the same formats.
+
+- **One process.** `tray` is the reader (`serve` on a thread, the model
+  kept loaded: no `idle_exit`), the five keys (RegisterHotKey on its own
+  window, handled in process), an icon in the notification area with a menu
+  (read the clipboard or the last reply, stop, skip, auto-read on or off,
+  first paragraph only, voice from the installed ones in voices.tsv, open
+  the log folder, quit), and notes as tray balloons with no sound (`notes=off`
+  in `config`: the log only). The icon is grey idle, blue with auto-read on,
+  green while reading; the tooltip says which. Keys and menu go to a worker
+  thread, which talks to the reader through its pipe like any client, so
+  hooks, WSL and `pocket-speak say` share the one reader. A key another
+  program holds (a running hotkeys.ps1) is retried every 10 s.
+- **Started at logon** by a Startup shortcut to `conhost.exe --headless
+  pocket-speak.exe tray`: the binary is a console program, and a shortcut
+  straight to it would open a terminal window (Windows Terminal is the
+  default console here). `--headless` gives it a console with no window
+  (RAN: no new visible window, no new Windows Terminal).
+  There is no "read the selection" in the menu: opening it moves the focus
+  to the taskbar.
+- **One tray per kit** (a named mutex); `tray --stop` closes it and waits
+  for the process to exit. A reader a
+  script started is asked to quit and the tray takes the pipe; if the
+  reader ends (`pocket-speak quit`), the tray starts it again, reading
+  `model` and `threads` afresh. The listener now stops with its server, so a
+  server can start again in the same process (the pipe it held refused the
+  new one's first instance: RAN, "Access is denied", before the fix).
+- **The hook** (`hook.rs`) reads the hook JSON, takes `last_assistant_message`
+  or else the transcript's assistant text after the last user line, saves
+  it to `run\claude-last.md` (through a temporary file and a rename), and
+  with auto-speak on queues it on the reader (first paragraph unless
+  `auto_length=full`; id `SESSION:HASH` as claude-save.ps1, so a second
+  firing is a duplicate). No reader: it starts the tray detached, with no
+  console window, null stdio and our standard handles not inherited, so
+  Claude's pipes close when the hook exits. If a tray is already up but its
+  reader does not answer (no model, say), the hook tries for 1.5 s and gives
+  up rather than make every turn wait 20 s. It always
+  exits 0; problems go to `run\hook.log`.
+- **From WSL**, the Stop hook runs the Windows binary through interop:
+  `/mnt/c/Users/onemind/AppData/Local/pocket-speak/bin/pocket-speak.exe hook
+  claude --wsl-root "$(wslpath -w /)"`. The reply normally comes from
+  `last_assistant_message`; a Linux `transcript_path` is read through
+  `\\wsl.localhost\<distro>\...` only when `--wsl-root` is given. No reader
+  runs inside WSL.
+- **The selection** (`selection.rs`) comes from UI Automation first: the
+  focused element's TextPattern (or the nearest of three ancestors that has
+  one) gives its selected text without the clipboard or a key, and an empty
+  answer there means nothing is selected; a UI Automation call that fails
+  (a hung app) is reported, and no key is sent. Only an app with no
+  TextPattern gets the old copy: ctrl+insert (`copy_key`), waiting up to
+  800 ms for the clipboard's sequence number to change, then putting back
+  every format it saved (not bitmaps, metafiles or OLE's own formats), marked
+  to stay out of clipboard history. A copy that lands after 800 ms is not
+  undone. `copy_key=none` never copies. Each UI Automation call to a hung app
+  times out in 2 s, but a read makes up to a dozen, and a Stop waits behind
+  a read in progress.
+
+**The seam for dictation** (not built): every key and menu entry is an
+`actions::Action`, bound in `actions::KEYS` and carried out by
+`actions::perform` against a `Desk` (the platform: selection, clipboard,
+notes). Dictation would be an action (F9, as omarchy-dictation on Linux),
+audio input a `capture` module beside `playback` owned by the reader, and
+the text handed to the Desk to type or paste.
+
+**Files the tray and hook write**, each bounded: `run\tray.log` (rotated to
+`tray.log.old` past 64 KiB, so at most 128 KiB, lines time-stamped UTC),
+`run\hook.log` (the same), `run\state.json` (one object), `run\claude-last.md`
+(one reply, at most what the hook read: 16 MiB of stdin), `config` and
+`state\autospeak` (rewritten whole). `serve --log` keeps its 64 KiB cap.
+
+### What was run, 2026-12-12 (effatha, Windows 11)
+
+All with `output=null` (no device opened), a scratch kit, `keys=off` and
+`notes=off` unless said; keys were delivered as `WM_HOTKEY` posted to the
+tray's window, not pressed.
+
+- **Build** (RAN): `cargo build/test/clippy -D warnings` on Windows, 45 tests
+  pass; on Linux the same 45, clippy and `fmt --check` clean.
+- **Memory** (RAN): ready 0.7-0.8 s after start; 189-190 MB working set
+  idle with the model loaded, 259-262 MB after reads, 381 MB peak (the
+  load), 13 threads. The conhost holding its console is separate.
+- **Latency** (RAN): `Win+F10` to `ok playing` 1-5 ms; the read's first
+  audio 54-157 ms after it started (null output, so no device open time);
+  the PowerShell kit took 1-5 s before anything happened.
+- **Keys** (RAN): Win+F10 read the saved reply and, pressed again while
+  reading, stopped it; Win+Shift+F10 and Win+Alt+F10 flipped
+  `state\autospeak` and `auto_length` and kept the rest of `config`;
+  Shift+F10 read the clipboard (only its length logged); F10 with the
+  focused window answering no TextPattern and `copy_key=none` said "nothing
+  to read" without a key sent. A tray that wanted the keys while hotkeys.ps1
+  held them logged 1409 for each and kept trying.
+- **Hook** (RAN): a reply queued in 44-52 ms, the same reply again was a
+  duplicate, `café —` survived byte for byte; with no reader the hook
+  started the tray and the reply played, the hook back in ~0.5 s.
+- **WSL** (RAN): a real `claude -p` in a scratch WSL directory, with the
+  hook in its project settings, saved the reply in the Windows kit and the
+  tray read it; the transcript fallback read a Linux path through
+  `--wsl-root`; a tray started from WSL ran on in the desktop session.
+- **UI Automation** (RAN, `pocket-speak selection --window`): a WPF TextBox
+  of my own (never focused, off screen) gave its selection; WinForms TextBox
+  and RichTextBox test windows gave none (TextPattern or selection not
+  exposed while unfocused; not dug into). Probing for a TextPattern only (no
+  text read) in the desk's open windows: Notepad (Win32 RichEditD2DPT),
+  Windows Terminal (XAML) and Zen (Gecko) have one; warp-oss, Obsidian
+  (Electron, which may build its tree only once asked) and the console
+  windows have none, so F10 there falls back to the copy.
+
+### Not established
+
+- Anything heard, and a real device's open time in the latency.
+- A physical key press; the menu and the balloons seen (the menu was never
+  opened, the balloons were off in the scratch kit).
+- The copy fallback live: sending ctrl+insert would have gone to the
+  maintainer's window. Its save and restore of the clipboard is unrun.
+- Selection read through focus in Notepad, Windows Terminal or Zen:
+  only that they expose a TextPattern was checked.
+- Explorer restarting (the icon is re-added on `TaskbarCreated`, unrun),
+  and the icon's retry when the taskbar is not ready at logon (unrun).
+- A reviewer's findings fixed after the runs above and re-run only through
+  the scratch tray test: see the commit body.
