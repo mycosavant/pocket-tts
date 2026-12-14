@@ -230,6 +230,35 @@ What to know before using it:
 - The run does no validation, which needs the teacher's targets; evaluate the checkpoints instead
   (see [Evaluate](#evaluate)).
 
+### Reinforcement learning on z
+
+`gaussian_z_rl.yaml` fine-tunes a trained model to make fewer word errors on texts it finds hard
+(`training/rl/gaussian_z_rl.py`). Each step generates 64 rollouts of one text, each with its own
+noise on the backbone weights (`rl.weight_noise`), scores them with Whisper, and moves the
+backbone output z toward the rollouts that beat their group. An anchor keeps z close to the
+starting model's. Only the backbone trains (Muon); the sampler head, the EOS head and Mimi are
+frozen.
+
+You provide:
+- A model to start from: `model_config` with `start_from_pretrained: true` (the example uses the
+  released 24-layer English model), or your own checkpoint as in `depth_distill.yaml`.
+- `rl.text_file`: the texts to get better at, one per line. Keep some apart for evaluation.
+- `rl.anchor_text_file`: ordinary texts, one per line (e.g. transcripts of your training data).
+- `data.train_jsonl`: a training manifest, used only for its voice prompts.
+
+```bash
+uv run training/train.py training/configs/gaussian_z_rl.yaml
+```
+
+The run takes about 4 hours on one H100. In the log, `rl_reward` is minus the mean WER of the
+rollouts, `rl_reward_sd` its spread within the group (no spread, no gradient) and `rl_no_eos` the
+share of rollouts that never stop. Set `rl.weight_noise: 0` to explore with per-frame noise on z
+instead (`rl.sigma`; `rl.rl_weight` then needs retuning). Another reward can replace `WhisperWER`
+in `train.py` (see `Reward` in `training/reward`).
+
+Evaluate the EMA weights at `--cfg 1`, on held-out texts of the kind you trained on, and on the
+usual LibriSpeech test-clean list for regressions on ordinary text.
+
 ### Training format
 
 By default, the training saves:

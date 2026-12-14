@@ -14,6 +14,7 @@ if __name__ == "__main__":
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import logging
+import multiprocessing
 import signal
 import sys
 import time
@@ -33,15 +34,18 @@ from training.dataloader.teacher_cache import cached_batches
 from training.distributed import (
     average_grads,
     avg_across_ranks,
+    exit_training,
     get_rank,
     get_world_size,
     init_distributed,
     is_torchrun,
-    shutdown_distributed,
 )
 from training.modules.builders import build_models
 from training.modules.model import TrainableTTS
-from training.refl import Rewards, refl_loss
+from training.reward.utmos_ctc import UtmosCtc
+from training.reward.whisper_wer import WhisperWER
+from training.rl.gaussian_z_rl import GaussianZRL
+from training.rl.refl import refl_loss
 from training.train_utils import (
     ProgressLog,
     _compile_models,
@@ -51,6 +55,7 @@ from training.train_utils import (
     ensure_train_latents,
     git_commit,
     lr_at,
+    rss_gib,
     setup_logging,
     write_samples,
 )
@@ -148,8 +153,8 @@ def setup(config_path: str) -> Run:
     )
 
     wrapped: nn.Module = model
-    if is_torchrun() and args.refl.enabled:
-        # REFL averages its gradients itself; the ranks start from rank 0's weights, as under DDP.
+    if is_torchrun() and (args.refl.enabled or args.rl.enabled):
+        # REFL and RL average their gradients themselves; the ranks start from rank 0's weights, as under DDP.
         for t in model.state_dict().values():
             torch.distributed.broadcast(t, 0)
     elif is_torchrun():
@@ -216,7 +221,12 @@ def main(config_path: str):
     autocast = torch.autocast(
         device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
     )
-    refl_rewards = Rewards(args.refl, device, mimi) if args.refl.enabled else None
+    refl_rewards = UtmosCtc(args.refl, device, mimi) if args.refl.enabled else None
+    rl = None
+    if args.rl.enabled:
+        # Any other reward (audio, text) -> one number per rollout can go here.
+        reward = WhisperWER(args.rl.asr, mimi.sample_rate, device)
+        rl = GaussianZRL(args.rl, mimi, tokenize, reward)
     model.train()
     # scancel sends SIGTERM 30s (KillWait) before SIGKILL; finish the step and
     # checkpoint inside that window so a cancelled job resumes losslessly.
@@ -228,6 +238,13 @@ def main(config_path: str):
 
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGUSR1, _request_stop)
+    # graceful stop with no 30 s deadline: `touch <run_dir>/STOP`, the run checkpoints after
+    # its current step and exits. A STOP left from the last stop is renamed so a resume runs.
+    _stop_file = os.path.join(args.run_dir, "STOP")
+    if rank == 0 and os.path.exists(_stop_file):
+        os.rename(_stop_file, f"{_stop_file}.used_{int(time.time())}")
+    if run.world_size > 1:
+        torch.distributed.barrier()
     if rank == 0:
         logger.info("starting training loop, first step can take a few minutes (compilation etc.)")
     last_log = time.time()
@@ -240,6 +257,10 @@ def main(config_path: str):
             group["lr"] = lr * group.get("lr_scale", 1.0)
         optimizer.zero_grad()
         for micro in range(args.grad_accum_steps):
+            # Under DDP, all-reduce only on the last micro-batch. DDP decides at forward time
+            # whether the backward synchronizes, so the flag (what DDP.no_sync sets) goes first.
+            if isinstance(run.wrapped, DDP):
+                run.wrapped.require_backward_grad_sync = micro == args.grad_accum_steps - 1
             if cache is not None:
                 (
                     latents,
@@ -255,16 +276,19 @@ def main(config_path: str):
                     mimi, batch, device
                 )
                 text_tokens, z_target = batch.text_tokens, None
-            with autocast:
-                loss, metrics = run.wrapped(
-                    latents,
-                    mask,
-                    text_tokens,
-                    voice_prompt_latents,
-                    update_stats=step < args.stats_ema_steps,
-                    num_voice_prompt_frames=num_voice_prompt_frames,
-                    z_target=z_target,
-                )
+            if rl is not None:  # the batch only provides voices
+                loss, metrics = rl.loss(model, voice_prompt_latents, num_voice_prompt_frames)
+            else:
+                with autocast:
+                    loss, metrics = run.wrapped(
+                        latents,
+                        mask,
+                        text_tokens,
+                        voice_prompt_latents,
+                        update_stats=step < args.stats_ema_steps,
+                        num_voice_prompt_frames=num_voice_prompt_frames,
+                        z_target=z_target,
+                    )
             if refl_rewards is not None:
                 reward_loss, refl_stats = refl_loss(
                     model,
@@ -279,15 +303,8 @@ def main(config_path: str):
                 metrics.update(refl_stats)
                 if reward_loss is not None:
                     loss = loss + reward_loss
-            # Under DDP, allreduce only on the last micro-batch.
-            last_micro = micro == args.grad_accum_steps - 1
-            scaled = loss / args.grad_accum_steps
-            if not last_micro and isinstance(run.wrapped, DDP):
-                with run.wrapped.no_sync():
-                    scaled.backward()
-            else:
-                scaled.backward()
-        if refl_rewards is not None and run.world_size > 1:
+            (loss / args.grad_accum_steps).backward()
+        if (refl_rewards is not None or rl is not None) and run.world_size > 1:
             average_grads([p for p in model.parameters() if p.requires_grad])
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.optim.max_norm)
         if not torch.isfinite(grad_norm):
@@ -298,7 +315,10 @@ def main(config_path: str):
         if ema is not None:
             ema.update(model)
 
-        stop = torch.tensor(float(stop_requested), device=device)
+        stop = torch.tensor(
+            float(stop_requested or os.path.exists(os.path.join(args.run_dir, "STOP"))),
+            device=device,
+        )
         if run.world_size > 1:
             torch.distributed.all_reduce(stop, op=torch.distributed.ReduceOp.MAX)
         if stop.item():
@@ -312,8 +332,7 @@ def main(config_path: str):
                 progress.log("checkpoint", step + 1)
             if train_data is not None:
                 train_data.close()
-            shutdown_distributed()
-            return
+            exit_training()
 
         steps_since_log += 1
         if rank == 0 and step == start_step and args.compile:
@@ -326,10 +345,26 @@ def main(config_path: str):
             last_log, steps_since_log = now, 0
             values = {k: v.item() for k, v in metrics.items() if v.numel() == 1}
             shown = {k: f"{v:.4f}" for k, v in values.items()}
-            logger.info(
-                f"step {step + 1} | lr {lr:.2e} | grad {grad_norm:.2f} | {speed:.2f} it/s | {shown}"
+            # Host memory of this process and of its children (the dataloader processes): a
+            # steady climb over a long run points at a leak before the node starts swapping.
+            rss, child_rss = (
+                rss_gib(os.getpid()),
+                sum(rss_gib(p.pid) for p in multiprocessing.active_children() if p.pid),
             )
-            progress.log("train", step + 1, values, lr=lr, grad_norm=grad_norm.item(), it_s=speed)
+            logger.info(
+                f"step {step + 1} | lr {lr:.2e} | grad {grad_norm:.2f} | {speed:.2f} it/s | "
+                f"rss {rss:.1f}+{child_rss:.1f} GiB | {shown}"
+            )
+            progress.log(
+                "train",
+                step + 1,
+                values,
+                lr=lr,
+                grad_norm=grad_norm.item(),
+                it_s=speed,
+                rss_gib=rss,
+                child_rss_gib=child_rss,
+            )
         if rank == 0 and step - start_step == VERBOSE_STEPS - 1:
             logger.info(f"per-step logging done, logging every {args.log_freq} steps from now on")
 
@@ -365,7 +400,7 @@ def main(config_path: str):
         logger.info("done")
     if train_data is not None:
         train_data.close()
-    shutdown_distributed()
+    exit_training()
 
 
 @torch.no_grad()
