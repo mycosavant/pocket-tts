@@ -10,16 +10,7 @@ Supports Python 3.10, 3.11, 3.12, 3.13 and 3.14. Requires PyTorch 2.5+. Does not
 [🔊 Demo](https://kyutai.org/pocket-tts) | 
 [🐱‍💻GitHub Repository](https://github.com/kyutai-labs/pocket-tts) | 
 [🤗 Hugging Face Model Card](https://huggingface.co/kyutai/pocket-tts) | 
-[⚙️ Tech report](https://kyutai.org/blog/2026-01-13-pocket-tts) |
-[📄 Paper](https://arxiv.org/abs/2509.06926) | 
-[📚 Documentation](https://kyutai-labs.github.io/pocket-tts/)
-
-> [!NOTE]
-> **New (October 2026):** Small English models with 18.2M, 6.9M and 1.9M parameters (decoder included), up to 25x faster than real time on one CPU thread. Try them with `--language english_18m_2026-10`, `english_7m_2026-10` or `english_2m_2026-10`; see the [blog post](https://kyutai.org/blog/2026-10-20-pocket-tts-small) for how they were made.
->
-> **New (August 2026):** We've released the training code! Check out [`training/`](https://github.com/kyutai-labs/pocket-tts/blob/main/training/README.md) to start training your own models.
-> Open a PR to add your model to the [Models trained by the community](#models-trained-by-the-community) section.
-
+[📄 Paper](https://arxiv.org/abs/2509.06926)
 
 ## Main takeaways
 * Runs on CPU
@@ -35,6 +26,11 @@ Supports Python 3.10, 3.11, 3.12, 3.13 and 3.14. Requires PyTorch 2.5+. Does not
 * [Can run on client-side in the browser](#in-browser-implementations)
 
 Additional languages may be added in the future.
+
+## Tech reports
+* [Pocket TTS: a high-quality TTS with voice cloning that runs on CPU](https://kyutai.org/blog/2026-01-13-pocket-tts) (January 2026)
+* [Building a Pocket TTS with a drifting objective](https://kyutai.org/blog/2026-09-28-pocket-tts-drifting) (September 2026)
+* [The tiny TTS was actually 10x too big](https://kyutai.org/blog/2026-10-20-pocket-tts-small) (October 2026)
 
 ## Trying it from the website, without installing anything
 
@@ -120,6 +116,8 @@ Each [release](https://github.com/kyutai-labs/pocket-tts/releases) comes with a 
 tar xzf pocket-tts-*-x86_64-unknown-linux-gnu.tar.gz
 ./pocket-tts-*/pocket-tts generate --text "Hello world." --voice marius
 ```
+The x86 binaries need a CPU with AVX2 (Intel Haswell, AMD Zen, or newer). For older CPUs, the Linux and Windows releases also have a `-v2` archive (e.g. `pocket-tts-*-x86_64-unknown-linux-gnu-v2.tar.gz`), which only needs SSE4.2: it is as fast in the default mode, but slower with `--quantize`, so prefer the regular one when your CPU supports it.
+
 It is a Rust port built on [xn-ptts](https://github.com/gradium-ai/xn-ptts), whose sources are in [`rust/`](rust/). It runs on the CPU only, cannot load training checkpoints (`--checkpoint`), and its audio is not bit-identical to the Python package's, as the sampling noise differs.
 
 
@@ -272,7 +270,7 @@ We don't have official support for this yet, but you can try out one of these co
 - [jax-js](https://github.com/ekzhang/jax-js/tree/main/website/src/routes/tts) by @ekzhang: Using jax-js, a ML library for the web. Demo [here](https://jax-js.com/tts)
 
 
-## Alterative implementations
+## Alternative implementations
 - [pocket-tts-mlx](https://github.com/jishnuvenugopal/pocket-tts-mlx) by @jishnuvenugopal - MLX backend optimized for Apple Silicon
 - [pocket-tts-xn](https://github.com/gradium-ai/xn-ptts) by @LaurentMazare - A Rust port of Pocket TTS implemented with XN.
 - [pocket-tts-candle](https://github.com/babybirdprd/pocket-tts) by @babybirdprd - Candle version (Rust) with WebAssembly and PyO3 bindings.
@@ -476,6 +474,25 @@ uvx pocket-tts generate \
 The repository is gated: accept the terms on the model page and log in with `hf auth login` first.
 </details>
 
+<details>
+<summary><a href="https://huggingface.co/AfriSpeech/africa-tts">Africa TTS</a> by <a href="https://huggingface.co/AfriSpeech">AfriSpeech</a>, 6 layers</summary>
+
+92 African languages and English in one model, with a default voice per language, 2.4x faster than
+real time on 4 CPU cores. The model reads IPA, not spelling: convert text with
+[africa-g2p](https://github.com/AfriSpeech/africa-g2p) (English: espeak-ng), or use the
+[africa-tts package](https://github.com/AfriSpeech/africa-tts), which does it for you.
+[Live demo](https://huggingface.co/spaces/AfriSpeech/africa-tts-demo) ·
+[samples in 53 languages](https://huggingface.co/spaces/AfriSpeech/africa-tts-samples).
+
+```bash
+# Twi: "Welcome! My name is Kofi, and I am from Kumasi."
+uvx pocket-tts generate \
+  --config hf://AfriSpeech/africa-tts/config.yaml@c5229a271b4362bf7c9667eaf8249e5e40454d8e \
+  --voice hf://AfriSpeech/africa-tts/voices/twi.wav@c5229a271b4362bf7c9667eaf8249e5e40454d8e \
+  --text "akʷaaba! jɛfɾɛ me kofi, na mefiɾi kumase."
+```
+</details>
+
 Want your model here? Head to the [training Readme](https://github.com/kyutai-labs/pocket-tts/blob/main/training/README.md) to get started!
 
 ## Projects using Pocket TTS
@@ -501,6 +518,8 @@ Want your model here? Head to the [training Readme](https://github.com/kyutai-la
 - [Libratory](https://github.com/subev/libratory) by @subev - Turns PDFs into read-along audiobooks with the narration highlighted on the printed page; Pocket TTS is one of its local narrators, with voice cloning from the picker.
 - [ToBe SAID Android](https://play.google.com/store/apps/details?id=ai.lookbe.tts), [iOS/Mac](https://apps.apple.com/us/app/tobe-said/id6801981584), [Windows](https://apps.microsoft.com/detail/9mtw9scqhggc) by @lookbe - Pocket TTS that integrate into OS system voice with low latency and realtime streaming. Support quick language addition by using only HuggingFace url.
 - [Outmake](https://outmake.app) by @DaneBentley - Free Mac app for running open models on the Mac itself. Pocket TTS is one of its built-in voices, run on device through the MLX port ([mlx-community/pocket-tts](https://huggingface.co/mlx-community/pocket-tts)) with no Python.
+- [Animama](https://github.com/raymond-van/animama) by @raymond-van - Open-source AI companion desktop app (macOS, Windows) with a 3D VRM avatar. Pocket TTS is its free built-in voice, running on device, with optional voice cloning.
+- [AndroidPockeTTS](https://github.com/bioluminesceme/AndroidPockeTTS) by @bioluminesceme - Android TTS app. Comes with the 15 Kyutai voices built in. It reads EPUB, DOCX and TXT documents (with chapter detection) and is fully offline. Uses the Pocket TTS Rust runtime on your phone's CPU, with an option in settings for older hardware. The app code is fully AI-generated.
 
 
 ## Prohibited use

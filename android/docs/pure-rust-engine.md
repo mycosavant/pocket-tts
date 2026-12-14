@@ -151,11 +151,10 @@ it in; Gradle packages the same file as an app asset; the desk's
 `pocket-speak install` and CI's `tools/fetch-models.py` read it. The engine's tests
 fail when upstream moves a model's files without the script being rerun.
 
-The voice states come from the revision upstream's Python package uses
-(`a7056f50`). Upstream's Rust CLI pins an older one (`a3055dcb`), which the author
-reports has no voices for `english_2026-10` (not checked here). That would leave
-the CLI unable to load a stock voice for its own default model. That is upstream's
-to fix; this engine is unaffected.
+The voice states come from revision `a7056f50`. Upstream's Python package and
+Rust CLI now both pin `0fc18535`, which adds `english_2026-10_wer_rl`; every file
+`models.json` pins is byte-identical at both revisions (checked 2026-12-12), so the
+pin has not moved.
 
 Weights: int8 wherever the model's shapes allow it. The 2m models have a dimension
 of 112, not a multiple of int8's 32-wide blocks, so they load as float. At that
