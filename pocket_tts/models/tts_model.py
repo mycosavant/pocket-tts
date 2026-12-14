@@ -311,7 +311,7 @@ class TTSModel(nn.Module):
         Args:
             language: Optional language identifier to select a predefined config. Incompatible with
                 the `config` argument. Available options
-                are `"english_2026-01"`, `"english_2026-04"`, `"english_2026-09"`, `"english_2026-09_2"`, `"english_2026-10"`, `"english_drifting_26-09"`, `"english_18m_2026-10"`, `"english_18m_refl_2026-10"`, `"english_7m_2026-10"`, `"english_7m_refl_2026-10"`, `"english_2m_2026-10"`, `"english_2m_refl_2026-10"`, `"english"`, `"french"`, `"french_24l"`, `"german"`, `"german_24l"`, `"portuguese"`, `"portuguese_24l"`, `"italian"`, `"italian_24l"`, `"spanish"`, `"spanish_24l"`, `"dutch"`, `"dutch_24l"`.
+                are `"english_2026-01"`, `"english_2026-04"`, `"english_2026-09"`, `"english_2026-09_2"`, `"english_2026-10"`, `"english_2026-10_wer_rl"`, `"english_drifting_26-09"`, `"english_18m_2026-10"`, `"english_18m_refl_2026-10"`, `"english_7m_2026-10"`, `"english_7m_refl_2026-10"`, `"english_2m_2026-10"`, `"english_2m_refl_2026-10"`, `"english"`, `"french"`, `"french_24l"`, `"german"`, `"german_24l"`, `"portuguese"`, `"portuguese_24l"`, `"italian"`, `"italian_24l"`, `"spanish"`, `"spanish_24l"`, `"dutch"`, `"dutch_24l"`.
                 If neither `config` nor `language` is provided, defaults to `"english", which is the same model as 'english_2026-10'`.
             config: A path to a custom YAML config file: a local path (e.g., `"C://pocket_tts/pocket_tts_config.yaml"`),
                 an `https://` URL, or an `hf://` path (e.g. `"hf://<repo_id>/<path>[@revision]"`).
@@ -624,7 +624,9 @@ class TTSModel(nn.Module):
                 based on text length (1-3 frames).
             copy_state: Whether to create a deep copy of the model state before
                 generation. If True, preserves the original state for reuse.
-                If False, modifies the input state in-place. Defaults to True.
+                If False, modifies the input state in-place: a long text is generated in
+                chunks that each start from the voice prompt, so only the last chunk is
+                generated in the input state (earlier ones use a copy). Defaults to True.
             max_tokens: Long texts are generated in chunks of at most this many tokens.
                 Defaults to 50, or 25 with `teacher_force_previous_chunk`.
             teacher_force_previous_chunk: When True, each chunk after the first is generated
@@ -702,7 +704,9 @@ class TTSModel(nn.Module):
                 based on text length (1-3 frames). Defaults to None.
             copy_state: Whether to create a deep copy of the model state before
                 generation. If True, preserves the original state for reuse.
-                If False, modifies the input state in-place. Defaults to True.
+                If False, modifies the input state in-place: a long text is generated in
+                chunks that each start from the voice prompt, so only the last chunk is
+                generated in the input state (earlier ones use a copy). Defaults to True.
             max_tokens: Long texts are generated in chunks of at most this many tokens.
                 Defaults to 50, or 25 with `teacher_force_previous_chunk`.
             teacher_force_previous_chunk: When True, each chunk after the first is generated
@@ -769,7 +773,7 @@ class TTSModel(nn.Module):
 
         prev_chunk: str | None = None
         prev_latents: list[torch.Tensor] = []
-        for chunk in chunks:
+        for i, chunk in enumerate(chunks):
             if stop.is_set():
                 break
             forced, text_chunk = None, chunk
@@ -802,7 +806,8 @@ class TTSModel(nn.Module):
                 model_state=model_state,
                 text_to_generate=text_to_generate,
                 frames_after_eos=effective_frames,
-                copy_state=copy_state or teacher_force_previous_chunk,
+                # Every chunk starts from the voice state: only the last one may consume it.
+                copy_state=copy_state or teacher_force_previous_chunk or i < len(chunks) - 1,
                 stop=stop,
                 latents_out=prev_latents if teacher_force_previous_chunk else None,
                 forced_latents=forced,
@@ -1001,7 +1006,7 @@ class TTSModel(nn.Module):
             assert timer.elapsed_time_ms is not None
             steps_times.append(timer.elapsed_time_ms)
         else:
-            if os.environ.get("KPOCKET_TTS_ERROR_WITHOUT_EOS", "0") == "1":
+            if os.environ.get("POCKET_TTS_ERROR_WITHOUT_EOS", "0") == "1":
                 raise RuntimeError("Generation reached maximum length without EOS!")
             logger.warning(
                 "Maximum generation length reached without EOS, this very often indicates an error."
@@ -1082,7 +1087,11 @@ class TTSModel(nn.Module):
             if isinstance(audio_conditioning, str):
                 audio_conditioning = download_if_necessary(audio_conditioning)
 
-            return _import_model_state(audio_conditioning, self.device)
+            return _import_model_state(
+                audio_conditioning,
+                self.device,
+                init_states(self.flow_lm, batch_size=1, sequence_length=0),
+            )
 
         elif (
             isinstance(audio_conditioning, str)
@@ -1107,6 +1116,7 @@ class TTSModel(nn.Module):
                     get_predefined_voice(language=self.origin.stem, name=audio_conditioning)
                 ),
                 self.device,
+                init_states(self.flow_lm, batch_size=1, sequence_length=0),
             )
 
         if not self.has_voice_cloning and isinstance(audio_conditioning, (str, Path)):
