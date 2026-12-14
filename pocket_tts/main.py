@@ -92,6 +92,7 @@ def write_to_queue(
     text_to_generate: str,
     model_state: ModelState,
     stop: threading.Event,
+    teacher_force_previous_chunk: bool = False,
 ):
     """Allows writing to the StreamingResponse as if it were a file."""
 
@@ -110,7 +111,10 @@ def write_to_queue(
 
     model = _loaded_model()
     audio_chunks = model.generate_audio_stream(
-        model_state=model_state, text_to_generate=text_to_generate, stop=stop
+        model_state=model_state,
+        text_to_generate=text_to_generate,
+        stop=stop,
+        teacher_force_previous_chunk=teacher_force_previous_chunk,
     )
     # FileLikeToQueue only implements the write/close subset that StreamingWAVWriter uses.
     stream_audio_chunks(
@@ -119,14 +123,15 @@ def write_to_queue(
 
 
 def generate_data_with_state(
-    text_to_generate: str, model_state: ModelState
+    text_to_generate: str, model_state: ModelState, teacher_force_previous_chunk: bool = False
 ) -> Generator[bytes, None, None]:
     queue: Queue[bytes | None] = Queue()
     stop = threading.Event()
 
     # Run your function in a thread
     thread = threading.Thread(
-        target=write_to_queue, args=(queue, text_to_generate, model_state, stop)
+        target=write_to_queue,
+        args=(queue, text_to_generate, model_state, stop, teacher_force_previous_chunk),
     )
     thread.start()
 
@@ -149,6 +154,7 @@ def text_to_speech(
     text: str = Form(...),
     voice_url: str | None = Form(None),
     voice_wav: UploadFile | None = File(None),
+    teacher_force_previous_chunk: bool = Form(False),
 ) -> StreamingResponse:
     """
     Generate speech from text using the pre-loaded voice prompt or a custom voice.
@@ -157,6 +163,8 @@ def text_to_speech(
         text: Text to convert to speech
         voice_url: Optional built-in voice name (e.g., "alba"), or voice URL (http://, https://, or hf://)
         voice_wav: Optional uploaded voice file (mutually exclusive with voice_url)
+        teacher_force_previous_chunk: Generate each chunk of a long text as the continuation
+            of the previous one instead of starting afresh from the voice prompt
     """
     if not text.strip():
         raise HTTPException(status_code=400, detail="Text cannot be empty")
@@ -199,7 +207,7 @@ def text_to_speech(
         raise HTTPException(status_code=500, detail="The server has no default voice loaded.")
 
     return StreamingResponse(
-        generate_data_with_state(text, model_state),
+        generate_data_with_state(text, model_state, teacher_force_previous_chunk),
         media_type="audio/wav",
         headers={
             "Content-Disposition": "attachment; filename=generated_speech.wav",
@@ -217,7 +225,7 @@ def serve(
         str | None,
         typer.Option(
             help="Language for the TTS model. "
-            "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
+            "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_2026-10_wer_rl', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
             " Incompatible with the config argument. Default is 'english', which is the same model as 'english_2026-10'.",
             show_default=False,
         ),
@@ -283,7 +291,7 @@ def generate(
         typer.Option(
             help=(
                 "Language for the TTS model. "
-                "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
+                "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_2026-10_wer_rl', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
                 " Incompatible with the config argument. Default is 'english', which is the same model as 'english_2026-10'. "
                 "The '24l' variants are bigger models, "
                 "not distilled yet and here only as preview. They're not the final "
@@ -418,7 +426,7 @@ def export_voice(
         typer.Option(
             help=(
                 "Language for the TTS model. "
-                "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
+                "'english_2026-01', 'english_2026-04', 'english_2026-09', 'english_2026-09_2', 'english_2026-10', 'english_2026-10_wer_rl', 'english_drifting_26-09', 'english_18m_2026-10', 'english_18m_refl_2026-10', 'english_7m_2026-10', 'english_7m_refl_2026-10', 'english_2m_2026-10', 'english_2m_refl_2026-10', 'english', 'french', 'french_24l', 'german', 'german_24l', 'portuguese', 'portuguese_24l', 'italian', 'italian_24l', 'spanish', 'spanish_24l', 'dutch', 'dutch_24l'."
                 " Incompatible with the config argument. Default is 'english', which is the same model as 'english_2026-10'. "
                 "The '24l' variants are bigger models, "
                 "not distilled yet and here only as preview."
