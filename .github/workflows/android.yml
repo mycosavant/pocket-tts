@@ -59,6 +59,49 @@ jobs:
     - name: Tests
       working-directory: pocket-speak
       run: cargo test -p pocket-speak
+    # The kit's scripts run in Windows PowerShell 5.1: they must parse there,
+    # and install.ps1's Stop hook must survive a profile path with spaces and
+    # name a -Dest kit to the hook (which logs to that kit's run\hook.log).
+    - name: Kit scripts
+      working-directory: pocket-speak
+      shell: powershell
+      run: |
+        $ErrorActionPreference = 'Stop'
+        foreach ($script in Get-ChildItem windows\*.ps1) {
+          $errors = $null
+          [Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { throw "$($script.Name): $($errors -join '; ')" }
+        }
+        cargo build -q -p pocket-speak
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+        $binary = (Resolve-Path target\debug\pocket-speak.exe).Path
+        $root = Join-Path $env:RUNNER_TEMP 'kit test'
+        $env:USERPROFILE = Join-Path $root 'User Profile'
+        $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+        New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude", $env:LOCALAPPDATA | Out-Null
+        $default = Join-Path $env:LOCALAPPDATA 'pocket-speak'
+        $other = Join-Path $root 'Other Kit'
+        foreach ($run in 1, 2) {
+          & .\windows\install.ps1 -Binary $binary -ClaudeHook | Out-Host
+          & .\windows\install.ps1 -Binary $binary -Dest $other -ClaudeHook | Out-Host
+        }
+        $settings = Get-Content -Raw "$env:USERPROFILE\.claude\settings.json" | ConvertFrom-Json
+        $commands = @($settings.hooks.Stop | ForEach-Object { $_.hooks } | ForEach-Object { $_.command })
+        $commands | Out-Host
+        $expected = @(
+          ('"' + ("$default\bin\pocket-speak.exe" -replace '\\', '/') + '" hook claude'),
+          ('"' + ("$other\bin\pocket-speak.exe" -replace '\\', '/') + '" hook claude --home "' + ($other -replace '\\', '/') + '"')
+        )
+        if (Compare-Object $commands $expected) { throw 'the Stop hooks are not the two expected' }
+        $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+        foreach ($command in $commands) {
+          $env:HOOK = $command
+          & $bash -c 'eval $HOOK </dev/null'
+          if ($LASTEXITCODE -ne 0) { throw "the hook did not run: $command" }
+        }
+        foreach ($kit in $default, $other) {
+          if (-not (Test-Path "$kit\run\hook.log")) { throw "no hook.log in $kit" }
+        }
 
   # Every offered model on an arm64 CPU, the architecture of every phone this
   # app is meant for: the engine's tests against each, then its speed, the
