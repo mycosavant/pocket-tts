@@ -301,6 +301,7 @@ fn reader_loop(kit: Kit, to_ui: Sender<ToUi>) {
             on_error: None,
             log: None,
             events: Some(events),
+            watch_selections: None,
         };
         let result = serve::serve(options);
         if QUITTING.load(Ordering::Acquire) {

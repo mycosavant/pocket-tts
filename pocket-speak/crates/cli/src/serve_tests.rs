@@ -134,6 +134,7 @@ fn shared(dir: &std::path::Path) -> Shared {
             on_error: None,
             log: None,
             events: None,
+            watch_selections: None,
         },
         stopped: std::sync::atomic::AtomicBool::new(false),
         open: std::sync::atomic::AtomicUsize::new(0),

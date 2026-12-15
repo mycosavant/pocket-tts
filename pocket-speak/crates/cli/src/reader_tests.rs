@@ -41,6 +41,11 @@ fn the_reader_is_resident_unless_the_config_says() {
         Some("'/bin/pocket-speak' _note 'Read aloud failed'")
     );
     assert_eq!(after(&first, "--voice"), None);
+    // The reader watches the selections, marking beside its socket.
+    assert_eq!(
+        after(&first, "--watch-selections").as_deref(),
+        Some(root.join("run").to_str().unwrap())
+    );
     std::fs::write(kit.config_file(), "idle_exit=900\nvoice=jean\n").unwrap();
     let second = args(&kit);
     assert_eq!(after(&second, "--idle-exit").as_deref(), Some("900"));

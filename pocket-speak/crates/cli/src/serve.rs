@@ -60,6 +60,9 @@ pub struct ServeOptions {
     /// icon and notes. Called with the queue's lock held, so it must not
     /// block (the tray sends on a channel and posts a message).
     pub events: Option<Events>,
+    /// Where to mark when each Wayland selection last changed, watched for
+    /// the life of the server (see `watch`); ignored on Windows.
+    pub watch_selections: Option<PathBuf>,
 }
 
 pub type Events = Arc<dyn Fn(Event<'_>) + Send + Sync>;
@@ -203,6 +206,9 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         // Not an error: two clients raced to start one, and the other won.
         return Ok(());
     };
+    // Only the server holding the lock watches; dropped on every way out.
+    #[cfg(not(windows))]
+    let _watchers = options.watch_selections.as_deref().map(crate::watch::start);
 
     let shared = Arc::new(Shared {
         inner: Mutex::new(Inner {

@@ -25,6 +25,8 @@ mod selection;
 mod serve;
 #[cfg(windows)]
 mod tray;
+#[cfg(not(windows))]
+mod watch;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -44,7 +46,7 @@ usage: pocket-speak [options] < text
        pocket-speak serve [--socket PATH] [--state PATH] [--idle-exit SECS]
                           [--max-queue N] [--on-error COMMAND] [--log PATH]
                           [--model NAME] [--model-dir DIR] [--voice NAME]
-                          [--threads N] [--float]
+                          [--threads N] [--float] [--watch-selections DIR]
        pocket-speak say [--socket PATH] [--queue] [--source NAME] [--voice NAME]
                         [--model NAME] [--plain] [--id ID] [--wait MS] < text
        pocket-speak stop|skip|status|quit [--socket PATH | --home DIR]
@@ -94,7 +96,8 @@ come up. `say --id` names the text for the duplicate check.
 `device` prints the default output device and its format, without opening it.
 
 `read` and `toggle` read the selection (on Linux Wayland's primary
-selection), the clipboard, Claude's last reply, or stdin through the kit's
+selection, or the clipboard if a copy came after it and in the last 15 s),
+the clipboard, Claude's last reply, or stdin through the kit's
 reader, starting it if none runs; `toggle` stops a read in progress
 instead. The reader stays loaded until `quit` (`idle_exit=SECS` in the
 config to let it go). `auto` and `auto-length` set or print auto-speak of
@@ -381,6 +384,7 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
         on_error: None,
         log: None,
         events: None,
+        watch_selections: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -410,6 +414,9 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
                     .map_err(|e| format!("--threads: {e}"))?
             }
             "--float" => options.quantize = false,
+            "--watch-selections" => {
+                options.watch_selections = Some(PathBuf::from(value("--watch-selections")?))
+            }
             other => return Err(format!("unknown serve argument {other:?}")),
         }
     }

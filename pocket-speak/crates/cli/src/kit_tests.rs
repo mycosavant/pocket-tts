@@ -86,3 +86,27 @@ fn a_relative_home_is_made_absolute() {
     assert!(kit.root.is_absolute());
     assert_eq!(kit.home.as_deref(), Some(kit.root.as_path()));
 }
+
+#[test]
+fn terminal_classes_default_and_can_be_replaced() {
+    use super::{Config, TERMINAL_CLASSES};
+    let default = Config::parse("").terminal_classes();
+    assert_eq!(default.len(), TERMINAL_CLASSES.len());
+    for class in [
+        "dev.hypha.term",
+        "com.mitchellh.ghostty",
+        "foot",
+        "dev.warp.WarpOss",
+    ] {
+        assert!(default.iter().any(|c| c == class), "{class} missing");
+    }
+    let mine = Config::parse("terminal_classes=foot, my.term  kitty\n").terminal_classes();
+    assert_eq!(mine, ["foot", "my.term", "kitty"]);
+    let tabs = Config::parse("terminal_classes=foot\tkitty\n").terminal_classes();
+    assert_eq!(tabs, ["foot", "kitty"]);
+    assert!(
+        Config::parse("terminal_classes=none\n")
+            .terminal_classes()
+            .is_empty()
+    );
+}

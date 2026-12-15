@@ -88,7 +88,7 @@ fn last_words(kit: &Kit) -> String {
 
 /// Whether some reader holds the socket's lock (one still loading, say).
 /// A lock that cannot be taken at all is not "held".
-fn locked(kit: &Kit) -> bool {
+pub(crate) fn locked(kit: &Kit) -> bool {
     std::fs::OpenOptions::new()
         .write(true)
         .open(kit.socket().with_extension("lock"))
@@ -169,6 +169,7 @@ pub fn serve_args(kit: &Kit, exe: &std::path::Path) -> Vec<std::ffi::OsString> {
     pair("--model", config.model().into());
     pair("--threads", config.threads().to_string().into());
     pair("--max-queue", config.queue_max().to_string().into());
+    pair("--watch-selections", kit.run_dir().into());
     pair(
         "--on-error",
         format!(
