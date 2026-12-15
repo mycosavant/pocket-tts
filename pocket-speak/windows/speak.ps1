@@ -133,9 +133,12 @@ function Show-Note([string]$title, [string]$body = '') {
     } catch {}
 }
 
-# One argument for a Windows command line (the C runtime's rules).
+# One argument for a Windows command line (the C runtime's rules). Also
+# quoted when it holds one of cmd's metacharacters (& | < > ^ ( )): the
+# reader runs --on-error through cmd /C, where only quotes keep them
+# literal. (A % in a path is still expanded by cmd, quoted or not.)
 function ConvertTo-Arg([string]$arg) {
-    if ($arg -ne '' -and $arg -notmatch '[\s"]') { return $arg }
+    if ($arg -ne '' -and $arg -notmatch '[\s"&|<>^()]') { return $arg }
     $out = '"'
     $slashes = 0
     foreach ($c in $arg.ToCharArray()) {
