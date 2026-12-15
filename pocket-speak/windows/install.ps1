@@ -9,10 +9,16 @@
 # before `pocket-speak tray` (2026-12-12), kept for rollback; the binary
 # reads the same files.
 #
-# -ClaudeHook makes `pocket-speak.exe hook claude` the Stop hook in
+# A DIR other than the default is passed on as `--home DIR` to everything
+# that runs from it (the tray, the Stop hook, `tray --stop`), which would
+# otherwise use the default kit.
+#
+# -ClaudeHook makes `"DIR/bin/pocket-speak.exe" hook claude` (the path
+# quoted, for a profile path with spaces) the Stop hook in
 # %USERPROFILE%\.claude\settings.json: it backs the file up first (beside it,
-# .bak-<time>), prints both hashes, replaces a claude-save.ps1 entry if there
-# is one or else adds the entry (with jq), keeps every other hook, checks the
+# .bak-<time>), prints both hashes, replaces a claude-save.ps1 entry or an
+# earlier `hook claude` entry for the same binary (unquoted, say) if there is
+# one or else adds the entry (with jq), keeps every other hook, checks the
 # result parses, and does nothing if the entry is already there.
 #
 # -Startup starts the tray at logon: a shortcut `pocket-speak.lnk` in the
@@ -43,11 +49,16 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $utf8 = New-Object Text.UTF8Encoding($false)
 
 New-Item -ItemType Directory -Force $Dest, "$Dest\bin", "$Dest\run", "$Dest\state" | Out-Null
+# Absolute, and with no trailing backslash (which would escape a closing
+# quote on a command line): the tray and the hook run elsewhere.
+$Dest = (Resolve-Path $Dest).Path.TrimEnd('\')
+$homeArgs = @()
+if ($Dest -ne (Join-Path $env:LOCALAPPDATA 'pocket-speak')) { $homeArgs = @('--home', $Dest) }
 # A running tray or reader holds the binary open: stop them first (an older
 # binary has no `tray`, and says so; that is fine).
 if (Test-Path "$Dest\bin\pocket-speak.exe") {
     $ErrorActionPreference = 'Continue'
-    & "$Dest\bin\pocket-speak.exe" tray --stop 2>$null
+    & "$Dest\bin\pocket-speak.exe" tray --stop @homeArgs 2>$null
     & "$Dest\bin\pocket-speak.exe" quit --socket "$Dest\run\server.sock" 2>$null
     Start-Sleep -Milliseconds 500
     $ErrorActionPreference = 'Stop'
@@ -68,12 +79,19 @@ Get-ChildItem -Recurse -File $Dest -Exclude *.log, *.old, *.json, *.md, *.lock |
 $exe = "$Dest\bin\pocket-speak.exe"
 $conhost = "$env:WINDIR\System32\conhost.exe"
 $trayArgs = "--headless `"$exe`" tray"
+if ($homeArgs) { $trayArgs += " --home `"$Dest`"" }
 
 if ($ClaudeHook) {
     $settings = Join-Path $env:USERPROFILE '.claude\settings.json'
-    $command = ($exe -replace '\\', '/') + ' hook claude'
+    $command = '"' + ($exe -replace '\\', '/') + '" hook claude'
+    if ($homeArgs) { $command += ' --home "' + ($Dest -replace '\\', '/') + '"' }
+    # To jq through the environment: Windows PowerShell 5.1 passes a native
+    # argument's embedded quotes on unescaped, and the command has some.
+    $env:POCKET_SPEAK_HOOK = $command
+    $env:POCKET_SPEAK_EXE = $exe -replace '\\', '/'
     if (-not (Test-Path $settings)) { [IO.File]::WriteAllText($settings, "{}`n", $utf8) }
-    if ((Get-Content -Raw $settings).Contains($command)) {
+    & jq -e 'any(.hooks.Stop[]?.hooks[]?; .command == $ENV.POCKET_SPEAK_HOOK)' $settings | Out-Null
+    if ($LASTEXITCODE -eq 0) {
         "Stop hook: already in $settings; left as it is"
     } else {
         $backup = "$settings.bak-$(Get-Date -Format yyyyMMdd-HHmmss)"
@@ -82,15 +100,16 @@ if ($ClaudeHook) {
         $filter = New-TemporaryFile
         $out = New-TemporaryFile
         try {
-            # Program text through a file, the command as a jq string argument:
+            # Program text through a file, the command through the environment:
             # no quoting crosses PowerShell's native-argument handling.
-            $program = '.hooks.Stop = ((.hooks.Stop // []) | map(.hooks |= map(if ((.command // "") | contains("claude-save.ps1")) then (.command = $cmd | del(.timeout)) else . end)))' +
+            $program = '$ENV.POCKET_SPEAK_HOOK as $cmd | $ENV.POCKET_SPEAK_EXE as $exe' +
+                ' | .hooks.Stop = ((.hooks.Stop // []) | map(.hooks |= map(if ((.command // "") | contains("claude-save.ps1") or (contains($exe) and contains(" hook claude"))) then (.command = $cmd | del(.timeout)) else . end)))' +
                 ' | if ([.hooks.Stop[].hooks[]?.command] | index($cmd)) then . else .hooks.Stop += [{hooks: [{type: "command", command: $cmd}]}] end'
             [IO.File]::WriteAllText($filter.FullName, $program, $utf8)
             # jq writes UTF-8; read it as such, not in the console's code page.
             $previous = [Console]::OutputEncoding
             [Console]::OutputEncoding = $utf8
-            try { $json = & jq --arg cmd $command --from-file $filter.FullName $settings }
+            try { $json = & jq --from-file $filter.FullName $settings }
             finally { [Console]::OutputEncoding = $previous }
             if ($LASTEXITCODE -ne 0) { throw 'jq failed; settings.json left as it was' }
             $text = ($json -join "`n") + "`n"
