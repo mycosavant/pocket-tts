@@ -37,7 +37,7 @@
 #      output, reports that version
 # A failure in 6-8, or an interrupt (INT, TERM, HUP) there, copies the backup
 # back the same way, quits any reader the new binary started, and exits 1
-# saying "ROLLED BACK".
+# saying "ROLLED BACK" (130 after an interrupt, so deploy.sh stops there).
 #
 # The kit (which reader `quit` reaches) follows the usual environment:
 # POCKET_SPEAK_HOME, else the XDG directories. A scratch test sets both
@@ -178,20 +178,32 @@ swap_in() {
 quit_reader() {
   "$bin" quit >/dev/null 2>&1
   [[ -n $backup ]] && "$backup" quit >/dev/null 2>&1
+  # After a rollback $bin is the old binary again: the new one reaches a
+  # reader it started if it moved the socket.
+  [[ -x $built ]] && "$built" quit >/dev/null 2>&1
   return 0
 }
+serve_pid='' smoke=''
 
 rollback() {
   trap - INT TERM HUP
+  local rc=1
+  [[ $1 == interrupted ]] && rc=130
   say "verify failed: $*"
+  if [[ -n $serve_pid ]]; then
+    kill "$serve_pid" 2>/dev/null
+    wait "$serve_pid" 2>/dev/null
+    rm -rf "$smoke"
+  fi
   if [[ -z $backup ]]; then
+    quit_reader
     rm -f "$bin"
     say "ROLLED BACK: removed $bin (nothing was installed before)"
-    exit 1
+    exit $rc
   fi
   rm -f "$(dirname "$bin")/.pocket-speak.deploy-$$"
   if [[ $(sha256sum "$bin" 2>/dev/null | cut -c1-64) != "$before_hash" ]]; then
-    swap_in "$backup" || { say "ROLLBACK FAILED: could not restore $backup to $bin"; exit 1; }
+    swap_in "$backup" || { say "ROLLBACK FAILED: could not restore $backup to $bin"; exit $rc; }
   fi
   quit_reader
   local now_hash
@@ -201,7 +213,7 @@ rollback() {
   else
     say "ROLLBACK FAILED: $bin has sha256 ${now_hash:0:16}, expected ${before_hash:0:16} (backup: $backup)"
   fi
-  exit 1
+  exit $rc
 }
 
 # 5. Let a read in progress finish.
@@ -229,7 +241,7 @@ grep '^FAIL' <<<"$doctor" | while read -r line; do say "doctor: $line"; done
 smoke=$dir/smoke-$$
 mkdir -p "$smoke"
 POCKET_SPEAK_OUTPUT=null "$bin" serve --socket "$smoke/s.sock" --state "$smoke/state.json" \
-  --log "$smoke/serve.log" --idle-exit 60 </dev/null >/dev/null 2>&1 &
+  --log "$smoke/serve.log" --idle-exit 60 </dev/null >/dev/null 2>&1 9>&- &
 serve_pid=$!
 reader=none
 for _ in $(seq 120); do
@@ -243,6 +255,7 @@ for _ in $(seq 20); do kill -0 "$serve_pid" 2>/dev/null || break; sleep 0.25; do
 kill "$serve_pid" 2>/dev/null
 wait "$serve_pid" 2>/dev/null
 rm -rf "$smoke"
+serve_pid=''
 names "$reader" "$expect" || rollback "a reader from the new binary reported ${reader:-nothing}, expected $expect"
 
 trap - INT TERM HUP
