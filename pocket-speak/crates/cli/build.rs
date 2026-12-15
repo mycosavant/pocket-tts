@@ -1,12 +1,14 @@
 //! Names the commit built, for `pocket-speak version` and the reader's
 //! state: `POCKET_SPEAK_COMMIT` from the environment if set (a build from a
 //! tarball), else `git rev-parse --short HEAD`, with `-dirty` when `git
-//! status` shows changes to tracked files, else `unknown`.
+//! status` shows changes to tracked files under `pocket-speak/` (what the
+//! binary is built from), else `unknown`.
 //!
-//! Reruns when HEAD moves (its file, the branch's ref, packed refs) or a
-//! source file of this crate changes. A change elsewhere in the tree (the
-//! engine, say) is not seen until one of those does, so `-dirty` is as of
-//! the last time this ran.
+//! Reruns when HEAD moves (its file, the branch's ref, packed refs: each
+//! only if it exists, since cargo reruns every build for a path that does
+//! not) or a source file of this crate changes. A change elsewhere in the
+//! tree (the engine, say) is not seen until one of those does, so `-dirty`
+//! is as of the last time this ran.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,20 +28,26 @@ fn main() {
         return;
     }
     // A worktree's HEAD lives in its own git dir; branches in the common one.
-    for path in ["HEAD", "packed-refs"] {
-        if let Some(file) = git(&["rev-parse", "--git-path", path]) {
-            println!("cargo:rerun-if-changed={}", absolute(&file).display());
+    // A branch whose ref is only in packed-refs has no file of its own.
+    let head = git(&["symbolic-ref", "-q", "HEAD"]);
+    for path in ["HEAD", "packed-refs"].into_iter().chain(head.as_deref()) {
+        if let Some(file) = git(&["rev-parse", "--git-path", path]).map(|f| absolute(&f))
+            && file.exists()
+        {
+            println!("cargo:rerun-if-changed={}", file.display());
         }
-    }
-    if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"])
-        && let Some(file) = git(&["rev-parse", "--git-path", &head])
-    {
-        println!("cargo:rerun-if-changed={}", absolute(&file).display());
     }
     let commit = match git(&["rev-parse", "--short=7", "HEAD"]) {
         Some(commit) => {
-            let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-                .is_some_and(|s| !s.is_empty());
+            // The crate is pocket-speak/crates/cli: its tree is two up.
+            let dirty = git(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--",
+                "../..",
+            ])
+            .is_some_and(|s| !s.is_empty());
             if dirty {
                 format!("{commit}-dirty")
             } else {
