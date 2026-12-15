@@ -53,3 +53,24 @@ fn the_reader_is_resident_unless_the_config_says() {
     assert_eq!(after(&second, "--voice"), None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(not(windows))]
+#[test]
+fn the_wayland_socket_is_named_only_when_there_is_one() {
+    use super::wayland_display;
+    use std::os::unix::net::UnixListener;
+    let dir = std::env::temp_dir().join(format!("reader-wayland-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(wayland_display(&dir), None);
+    // The lock beside it, and a file by the name, are not sockets.
+    std::fs::write(dir.join("wayland-1.lock"), "").unwrap();
+    std::fs::write(dir.join("wayland-9"), "").unwrap();
+    assert_eq!(wayland_display(&dir), None);
+    let _one = UnixListener::bind(dir.join("wayland-1")).unwrap();
+    assert_eq!(wayland_display(&dir).as_deref(), Some("wayland-1".as_ref()));
+    // Two compositors: no guess.
+    let _two = UnixListener::bind(dir.join("wayland-2")).unwrap();
+    assert_eq!(wayland_display(&dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

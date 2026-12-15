@@ -20,9 +20,10 @@
 //! The state goes to `--state` as one JSON object, rewritten in place, for a
 //! bar widget to watch. A read that fails runs `--on-error` with the message.
 //! A read the device drops is reopened by the player (see `playback`); one it
-//! cannot recover drops the queue too, which would only fail the same way.
-//! With `--idle-exit`, the server exits after that long with nothing to read,
-//! so an idle desk does not hold the model's memory.
+//! cannot recover drops what waited when it began too, which would only fail
+//! the same way. With `--idle-exit`, the server exits after that long with
+//! nothing to read (only `say` counts, not `status`), so an idle desk does
+//! not hold the model's memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -112,6 +113,9 @@ impl Item {
 pub struct Queue {
     pub waiting: VecDeque<Item>,
     pub playing: Option<(Item, Cancel)>,
+    /// How many items have ever been put in `waiting`: what came after a
+    /// point (a read starting) is the last this-minus-then of them.
+    pub pushed: u64,
 }
 
 /// What `say` did.
@@ -131,6 +135,7 @@ impl Queue {
             Mode::Replace => {
                 self.stop();
                 self.waiting.push_back(item);
+                self.pushed += 1;
                 Accepted::Now
             }
             Mode::Queue => {
@@ -141,6 +146,7 @@ impl Queue {
                     return Accepted::Duplicate;
                 }
                 self.waiting.push_back(item);
+                self.pushed += 1;
                 while self.waiting.len() > max_queue.max(1) {
                     self.waiting.pop_front();
                 }
@@ -162,6 +168,15 @@ impl Queue {
     pub fn stop(&mut self) {
         self.waiting.clear();
         self.skip();
+    }
+
+    /// Drops what was waiting when `pushed` was `since`, and keeps what came
+    /// after: the newer ones arrive at the back, and only the oldest go past
+    /// `max_queue`.
+    pub fn drop_waiting_from_before(&mut self, since: u64) {
+        let newer = usize::try_from(self.pushed - since).unwrap_or(usize::MAX);
+        let older = self.waiting.len().saturating_sub(newer);
+        self.waiting.drain(..older);
     }
 }
 
@@ -202,13 +217,17 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     // Not truncated: on Windows truncating a file another process has locked
     // fails, and the loser of a race must see the lock, not an error.
     let lock_path = options.socket.with_extension("lock");
-    let Some(lock) = take_lock(&lock_path, LOCK_WAIT)? else {
+    let socket = options.socket.clone();
+    let Some(lock) = take_lock(&lock_path, LOCK_WAIT, || serving(&socket))? else {
         // Not an error: two clients raced to start one, and the other won.
+        log("pocket-speak: another server holds this socket's lock");
         return Ok(());
     };
-    // Only the server holding the lock watches; dropped on every way out.
+    // Only the server holding the lock watches; dropped on every way out,
+    // and before the lock is let go (below), so they never remove the
+    // `watching` of the server that takes it next.
     #[cfg(not(windows))]
-    let _watchers = options.watch_selections.as_deref().map(crate::watch::start);
+    let watchers = options.watch_selections.as_deref().map(crate::watch::start);
 
     let shared = Arc::new(Shared {
         inner: Mutex::new(Inner {
@@ -268,21 +287,40 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         .store(true, std::sync::atomic::Ordering::Release);
     stop_listening(&shared, listener);
     let _ = std::fs::remove_file(&shared.options.socket);
+    #[cfg(not(windows))]
+    drop(watchers);
     drop(lock);
     Ok(())
 }
 
-/// How long a server that finds the lock held waits for it: a reader that
-/// is exiting (`quit`, idle) holds it until it has gone, and a client that
-/// came in that window must get a new reader, not none.
-const LOCK_WAIT: Duration = Duration::from_secs(3);
+/// How long a server that finds the lock held waits for it while the holder
+/// is not serving: a reader that is exiting (`quit`, idle) holds it until it
+/// has gone, which can take a few seconds (a device open that keeps
+/// failing, a model being loaded for a read), and a client that came in
+/// that window must get a new reader, not none. A holder that answers
+/// requests is a server: the wait ends at once.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a server waiting for the lock asks whether the holder serves.
+const SERVING_CHECK: Duration = Duration::from_millis(500);
+
+/// Whether a server answers on `socket`, and is not exiting.
+fn serving(socket: &Path) -> bool {
+    matches!(request(socket, "status", "", Duration::ZERO), Ok(reply) if reply.starts_with("ok"))
+}
 
 /// Takes the lock beside the socket, waiting up to `wait` for a holder to
-/// let go. None: another server holds it. A lock that cannot be taken at
-/// all (a file system without locks) is an error, not "held". Not
-/// truncated: on Windows truncating a file another process has locked
-/// fails, and the loser of a race must see the lock, not an error.
-pub(crate) fn take_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, String> {
+/// let go, unless `serving` says first (asked every [`SERVING_CHECK`]) that
+/// the holder is a server that stays. None: another server holds it. A
+/// lock that cannot be taken at all (a file system without locks) is an
+/// error, not "held". Not truncated: on Windows truncating a file another
+/// process has locked fails, and the loser of a race must see the lock,
+/// not an error.
+pub(crate) fn take_lock(
+    path: &Path,
+    wait: Duration,
+    serving: impl Fn() -> bool,
+) -> Result<Option<std::fs::File>, String> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -291,10 +329,17 @@ pub(crate) fn take_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::F
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let started = Instant::now();
+    let mut checked: Option<Instant> = None;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(Some(lock)),
             Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                if checked.is_none_or(|at| at.elapsed() >= SERVING_CHECK) {
+                    if serving() {
+                        return Ok(None);
+                    }
+                    checked = Some(Instant::now());
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -428,7 +473,6 @@ fn respond(shared: &Shared, header: &str, body: &str) -> String {
         // `exiting` makes the client exit 3, as if no server were running.
         return "err exiting: the server is exiting".into();
     }
-    inner.last_active = Instant::now();
     let reply = match verb {
         "say" => {
             let mode = match fields.get("mode").map(String::as_str) {
@@ -447,6 +491,9 @@ fn respond(shared: &Shared, header: &str, body: &str) -> String {
                 plain: fields.get("plain").is_some_and(|p| p == "1"),
                 id: fields.remove("id").filter(|i| !i.is_empty()),
             };
+            // Only something to read keeps an idle server: a bar asking for
+            // `status` every few seconds must not.
+            inner.last_active = Instant::now();
             match inner.queue.say(item, mode, shared.options.max_queue) {
                 Accepted::Now => "ok playing".to_string(),
                 Accepted::Queued(n) => format!("ok queued {n}"),
@@ -490,7 +537,7 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
     let mut voices: HashMap<PathBuf, Voice> = HashMap::new();
 
     loop {
-        let (item, cancel) = {
+        let (item, cancel, pushed) = {
             let mut inner = shared.inner.lock().unwrap();
             loop {
                 if inner.quitting {
@@ -502,7 +549,7 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
                     inner.queue.playing = Some((item.clone(), cancel.clone()));
                     inner.last_error = None;
                     write_state(&shared, &inner);
-                    break (item, cancel);
+                    break (item, cancel, inner.queue.pushed);
                 }
                 if let Some(idle) = options.idle_exit
                     && inner.last_active.elapsed() >= idle
@@ -555,9 +602,11 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
         inner.queue.playing = None;
         inner.last_active = Instant::now();
         if let Err(error) = result {
-            // The rest of the queue would only fail the same way.
+            // What waited when the read began would only fail the same way.
+            // What came during it is kept: one accepted (`ok playing`) while
+            // the device was failing gets a try of its own.
             if matches!(error, ReadError::Audio(_)) {
-                inner.queue.waiting.clear();
+                inner.queue.drop_waiting_from_before(pushed);
             }
             let e = error.to_string();
             inner.last_error = Some(e.clone());
@@ -849,7 +898,8 @@ pub fn request(
 }
 
 /// Sends one request and returns the reply line. The header carries the
-/// body's length, since the pipe cannot be half-closed.
+/// body's length, since the pipe cannot be half-closed. As on Unix, a reply
+/// not in within 10 s is an error.
 #[cfg(windows)]
 pub fn request(
     socket: &Path,
@@ -859,15 +909,13 @@ pub fn request(
 ) -> Result<String, ClientError> {
     let body = fit_body(header, body);
     let name = crate::pipe::pipe_name(socket);
-    let mut pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
+    let pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
         crate::pipe::ConnectError::NoServer => ClientError::NoServer,
         crate::pipe::ConnectError::Other(e) => ClientError::Other(format!("{name}: {e}")),
     })?;
-    let io = |e: std::io::Error| ClientError::Other(format!("{name}: {e}"));
     let message = format!("{header} length={}\n{body}", body.len());
-    pipe.write_all(message.as_bytes()).map_err(io)?;
-    let mut reply = String::new();
-    BufReader::new(pipe).read_line(&mut reply).map_err(io)?;
+    let reply = crate::pipe::exchange(pipe, message.into_bytes(), Duration::from_secs(10))
+        .map_err(|e| ClientError::Other(format!("{name}: {e}")))?;
     Ok(reply.trim_end().to_string())
 }
 
@@ -917,11 +965,24 @@ fn settle_state_with(path: &Path, reader_alive: fn(u64) -> bool) -> String {
     state.to_string()
 }
 
-/// Whether `pid` is a pocket-speak process.
+/// Whether `pid` runs this program: its name as the kernel keeps it
+/// (`comm`) is this executable's, whatever it was installed as.
 #[cfg(target_os = "linux")]
 fn reader_alive(pid: u64) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return true;
+    };
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .is_ok_and(|comm| comm.trim_end() == "pocket-speak")
+        .is_ok_and(|comm| comm_names(comm.trim_end_matches('\n'), &exe))
+}
+
+/// Whether `comm` is what the kernel names a process started from `exe`:
+/// the file name, cut to 15 bytes.
+#[cfg(target_os = "linux")]
+fn comm_names(comm: &str, exe: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let name = exe.file_name().map_or(&[][..], |n| n.as_bytes());
+    !comm.is_empty() && comm.as_bytes() == &name[..name.len().min(15)]
 }
 
 /// Elsewhere a reader's life is not looked into (the Windows tray resets

@@ -16,6 +16,16 @@
 //! marked to stay out of clipboard history; the copied selection itself
 //! may still appear there (Win+V).
 //!
+//! **A hung clipboard owner.** Reading a format its owner renders only on
+//! demand (delayed rendering) sends the owner WM_RENDERFORMAT and waits for
+//! it with no timeout, so an owner that hangs would hang the worker (and a
+//! Stop queued behind it). The owner is first asked to answer a WM_NULL
+//! within 500 ms; if it does not, the clipboard is not read: the copy goes
+//! ahead unsaved, its selection left on the clipboard and nothing put back,
+//! and a read of the clipboard is an error. An owner that answers and then
+//! hangs while rendering can still hold the worker; there is no way to
+//! tell an unrendered format from a rendered one without asking for it.
+//!
 //! **Terminals.** A program in Windows Terminal can draw a selection of its
 //! own (Claude Code's fullscreen view, tmux or vim with the mouse on), which
 //! the terminal does not know of: its TextPattern then says, truly, that
@@ -26,7 +36,9 @@
 //! ([`crate::actions::terminal_copy_counts`]); the worker notes when it
 //! changes ([`Reader::watch_clipboard`]). No key is sent to a terminal:
 //! with no selection of its own, Windows Terminal passes the copy key on to
-//! the program as input.
+//! the program as input. A copy marked private (a password manager's:
+//! `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer
+//! Ignore`, or `CanIncludeInClipboardHistory` 0) is not read this way.
 //!
 //! UI Automation runs on the calling thread, which must be the tray's
 //! worker (a COM apartment of its own). Each call to a hung app times out
@@ -40,14 +52,14 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    TreeScope_Subtree, UIA_TextPatternId,
+    TreeScope_Subtree, UIA_E_TIMEOUT, UIA_TextPatternId,
 };
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -58,7 +70,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU,
     VK_RWIN, VK_SHIFT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, HWND_MESSAGE, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
+};
 
 /// What a selection read found, and where.
 pub struct Found {
@@ -168,6 +182,10 @@ impl Reader {
                     self.copied_ago(),
                 ) =>
             {
+                if self.private_clipboard() {
+                    crate::log("pocket-speak: the recent copy is marked private; not read");
+                    return Ok(found);
+                }
                 let ago = self.copied_ago().unwrap_or_default().as_millis();
                 return Ok(Found {
                     text: self.clipboard()?,
@@ -222,10 +240,15 @@ impl Reader {
             let mut element = Some(focused);
             for _ in 0..4 {
                 let Some(current) = element else { break };
-                if let Some(found) = selection_of(&current) {
+                if let Some(found) = selection_of(&current)? {
                     return Ok(Some(found));
                 }
-                element = walker.GetParentElement(&current).ok();
+                element = match walker.GetParentElement(&current) {
+                    Ok(parent) => Some(parent),
+                    Err(e) if timed_out(&e) => return Err(e.to_string()),
+                    // The root (no parent), or one gone meanwhile.
+                    Err(_) => None,
+                };
             }
             crate::log(&format!(
                 "pocket-speak: the focused element ({name}) and its parents have no TextPattern"
@@ -253,7 +276,7 @@ impl Reader {
                 .map_err(|e| e.to_string())?;
             for i in 0..all.Length().unwrap_or(0) {
                 if let Ok(element) = all.GetElement(i)
-                    && let Some(found) = selection_of(&element)
+                    && let Some(found) = selection_of(&element)?
                     && !found.text.trim().is_empty()
                 {
                     return Ok(Some(found));
@@ -284,7 +307,7 @@ impl Reader {
             let mut first = None;
             for i in 0..all.Length().unwrap_or(0) {
                 if let Ok(element) = all.GetElement(i)
-                    && let Some(found) = selection_of(&element)
+                    && let Some(found) = selection_of(&element)?
                 {
                     if crate::actions::is_terminal(&found.how) {
                         return Ok(Some(found));
@@ -343,10 +366,19 @@ impl Reader {
         Ok((count, first))
     }
 
-    /// Copies the selection with `key` and gives the clipboard back.
+    /// Copies the selection with `key` and gives the clipboard back (when
+    /// its owner answered, so that it could be saved).
     fn copy_selection(&self, key: &str) -> Result<String, String> {
         wait_for_modifiers_up(Duration::from_secs(1));
-        let saved = Clipboard::open(self.owner)?.save();
+        let saved = if owner_answers() {
+            Some(Clipboard::open(self.owner)?.save())
+        } else {
+            crate::log(
+                "pocket-speak: the clipboard's owner is not answering; \
+                 the clipboard is not saved, nor put back",
+            );
+            None
+        };
         // SAFETY: plain FFI.
         let before = unsafe { GetClipboardSequenceNumber() };
         send_copy(if key == "ctrl+c" { VK_C } else { VK_INSERT });
@@ -363,7 +395,9 @@ impl Reader {
         std::thread::sleep(Duration::from_millis(40));
         let clipboard = Clipboard::open(self.owner)?;
         let text = clipboard.text();
-        clipboard.restore(&saved);
+        if let Some(saved) = &saved {
+            clipboard.restore(saved);
+        }
         drop(clipboard);
         // Our own copy and restore are not a copy the person made.
         // SAFETY: plain FFI.
@@ -374,28 +408,96 @@ impl Reader {
 
     /// The clipboard's text, without changing it.
     pub fn clipboard(&self) -> Result<String, String> {
+        if !owner_answers() {
+            return Err("the program that owns the clipboard is not answering".into());
+        }
         Ok(Clipboard::open(self.owner)?.text())
+    }
+
+    /// Whether the clipboard's content asks to be kept from monitors and
+    /// history (a password manager's copy). Unsure (its marker unreadable)
+    /// counts as private.
+    fn private_clipboard(&self) -> bool {
+        let format = |name: &str| {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: a NUL-terminated name.
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        };
+        // SAFETY: plain FFI; needs no open clipboard.
+        let present =
+            |format: u32| format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0;
+        if present(format("ExcludeClipboardContentFromMonitorProcessing"))
+            || present(format("Clipboard Viewer Ignore"))
+        {
+            return true;
+        }
+        let history = format("CanIncludeInClipboardHistory");
+        if !present(history) {
+            return false;
+        }
+        // A DWORD: 0 keeps the content out of history.
+        if !owner_answers() {
+            return true;
+        }
+        let Ok(_clipboard) = Clipboard::open(self.owner) else {
+            return true;
+        };
+        match global_bytes(history) {
+            Some(bytes) if bytes.len() >= 4 => {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0
+            }
+            _ => true,
+        }
     }
 }
 
-/// The selected text of `element`'s TextPattern, if it has one.
-unsafe fn selection_of(element: &IUIAutomationElement) -> Option<Found> {
+/// Whether the clipboard's owner answers a WM_NULL within 500 ms, so a
+/// format it renders on demand can be asked for (see the module's doc). No
+/// owner, or one gone, has nothing left to render.
+fn owner_answers() -> bool {
+    // SAFETY: plain FFI; the window is only sent WM_NULL.
+    unsafe {
+        let owner = GetClipboardOwner();
+        if owner.is_null() || IsWindow(owner) == 0 {
+            return true;
+        }
+        let mut result = 0;
+        SendMessageTimeoutW(owner, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &mut result) != 0
+    }
+}
+
+/// Whether a UI Automation call failed because the app did not answer in
+/// time (UIA_E_TIMEOUT), rather than for want of what was asked.
+fn timed_out(error: &windows::core::Error) -> bool {
+    error.code() == windows::core::HRESULT(UIA_E_TIMEOUT as i32)
+}
+
+/// The selected text of `element`'s TextPattern, if it has one. An app
+/// that does not answer whether it has one is an error, not "none" (which
+/// would send it the copy key); so is any failure reading the selection of
+/// a TextPattern it has.
+unsafe fn selection_of(element: &IUIAutomationElement) -> Result<Option<Found>, String> {
+    let error = |e: windows::core::Error| e.to_string();
     // SAFETY: COM calls on a live interface.
     unsafe {
-        let pattern = element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .ok()?;
-        let ranges = pattern.GetSelection().ok()?;
+        let pattern =
+            match element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                Ok(pattern) => pattern,
+                Err(e) if timed_out(&e) => return Err(e.to_string()),
+                // No TextPattern (a null answer), or an element gone meanwhile.
+                Err(_) => return Ok(None),
+            };
+        let ranges = pattern.GetSelection().map_err(error)?;
         let mut text = String::new();
-        for i in 0..ranges.Length().unwrap_or(0) {
-            if let Ok(range) = ranges.GetElement(i)
-                && let Ok(part) = range.GetText(-1)
-            {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&part.to_string());
+        for i in 0..ranges.Length().map_err(error)? {
+            let part = ranges
+                .GetElement(i)
+                .and_then(|range| range.GetText(-1))
+                .map_err(error)?;
+            if !text.is_empty() {
+                text.push('\n');
             }
+            text.push_str(&part.to_string());
         }
         let framework = element
             .CurrentFrameworkId()
@@ -405,10 +507,10 @@ unsafe fn selection_of(element: &IUIAutomationElement) -> Option<Found> {
             .CurrentClassName()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        Some(Found {
+        Ok(Some(Found {
             text,
             how: format!("uia {framework}/{class}"),
-        })
+        }))
     }
 }
 

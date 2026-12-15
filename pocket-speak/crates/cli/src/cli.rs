@@ -54,7 +54,13 @@ pub fn run(verb: &str, mut args: Vec<String>) -> ExitCode {
     match command(verb, &mut args) {
         Ok(code) => code,
         Err(message) => {
-            crate::log(&format!("pocket-speak: {message}"));
+            let line = format!("pocket-speak: {message}");
+            crate::log(&line);
+            // The log may be cli.log by now: whoever typed it hears too.
+            if crate::logging_to_file() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
             ExitCode::from(2)
         }
     }
@@ -339,7 +345,8 @@ impl Desk for CliDesk {
             } else if !watch::watching(&dir) {
                 crate::log(
                     "pocket-speak: the reader is not watching the selections \
-                     (an older one, or started by hand): `pocket-speak quit` to replace it",
+                     (an older one, one started by hand, or one whose wl-paste cannot \
+                     reach the compositor: see server.log): `pocket-speak quit` to replace it",
                 );
             }
         }

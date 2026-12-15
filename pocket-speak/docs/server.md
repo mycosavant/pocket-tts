@@ -29,8 +29,11 @@ exiting (it answers `err exiting`), so a script can start one and retry with
 
 - **The model loads before the socket exists.** A client that can connect
   gets fast first audio; one that starts the server waits out the load with
-  `--wait`. A lock file next to the socket keeps it to one server per socket;
-  a second `serve` exits 0.
+  `--wait`. A lock file next to the socket keeps it to one server per socket:
+  a second `serve` exits 0 once the first answers requests. While the first
+  is still loading or exiting (after `quit` or its idle exit) the second
+  waits up to 30 s for the lock and takes over when it goes, so `quit` then
+  `serve` leaves a server running, not none.
 - **Queue or replace.** `say` cuts off what is playing and empties the queue
   (`replace`, the default): a key, a click or a menu entry means "read this
   now". `say --queue` waits its turn: a Claude reply that arrives on its own
@@ -51,7 +54,8 @@ exiting (it answers `err exiting`), so a script can start one and retry with
   plus `queued`.
 - **Failures.** `--on-error COMMAND` runs `COMMAND "message"` through `sh`. A
   read that fails on the audio device (none to open, or one not recovered)
-  also drops the queue, which would only fail the same way.
+  also drops what was waiting when it began, which would only fail the same
+  way; a `say` that came during the failing read is kept for a try of its own.
 - **Stderr may close under it.** The server outlives what started it, so
   every diagnostic goes through `log()`, which ignores a failed write;
   `eprintln!` panics on a closed stderr, and did, killing the reader thread
@@ -59,7 +63,9 @@ exiting (it answers `err exiting`), so a script can start one and retry with
   the queue's lock is held. If the reader thread panics anyway, the state is
   reset with an error.
 - **Memory.** `--idle-exit SECS` ends the server after that long with nothing
-  to read; hypha-speak passes 900 by default (`idle_exit=` in its config).
+  to read (only `say` and a read ending count: a bar asking for `status`
+  every few seconds does not keep it up); hypha-speak passes 900 by default
+  (`idle_exit=` in its config).
   *This said so until 2026-12-12 (branch `feat/linux`): a reader started by
   the desk commands now stays loaded unless the config sets `idle_exit`.*
 - **A voice or model per request.** `say --voice` and `say --model` apply to
@@ -203,13 +209,22 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
 - **Transport.** A named pipe, `\\.\pipe\pocket-speak-<16 hex>`, the hex
   from the SHA-256 of the `--socket` path, which keeps its other job: the lock
   file sits beside it. Default `%LOCALAPPDATA%\pocket-speak\run\server.sock`.
-  The pipe's DACL is `D:P(A;;GA;;;OW)` (its owner only), it rejects remote
+  The pipe is owned by and open only to the user the server runs as
+  (`O:SID D:P(A;;GA;;;SID)`, the SID from its token), it rejects remote
   clients, and the first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
-  Each client gets its own thread, since a pipe read has no timeout.
+  Each client gets its own thread, since a pipe read has no timeout. A client
+  opens the pipe at identification level (the server cannot impersonate it)
+  and talks only to a pipe its own user owns, so another user's pipe made
+  first under the name gets an error, not the text. *Until 2026-12-15 the
+  DACL was `D:P(A;;GA;;;OW)`: for an elevated server the owner is
+  Administrators, which shut that user's unelevated clients out; and clients
+  did not check whose pipe they had reached.*
 - **Framing.** A pipe cannot be half-closed, so a Windows client puts the
   body's byte length in the header (`length=N`); the server reads that many
   bytes. Without `length` it still reads to the end of the stream, so the Unix
-  client is unchanged.
+  client is unchanged. A pipe has no read timeout, so the Windows client runs
+  its exchange on a thread and cancels it if no reply is in within 10 s, the
+  Unix client's timeout (2026-12-15; until then it could wait for good).
 - **`--on-error`** runs `cmd /C COMMAND` with the message in
   `%POCKET_SPEAK_ERROR%`, never on the command line, and no console window.
 - **`--log PATH`** (every platform) sends diagnostics to PATH, capped at
@@ -486,7 +501,11 @@ waits for its own.
   port of warp-dev's `speak-to-phone.sh`: `/dev/tty`, else the first
   terminal on fd 0-2 up the ancestors (past a Claude Code `bg-pty-host`),
   tmux passthrough for a tmux pane, 32 KiB at most, cut at a character.
-  Terminals are opened with `O_NOCTTY`. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
+  Terminals are opened with `O_NOCTTY`. Each terminal device is written at
+  most once, however many ancestors hold it (`/dev/tty` included), with 1 s
+  for the write; one that took only part of the sequence is sent its end
+  (BEL, and ST in tmux; 200 ms at most) so the open OSC does not swallow
+  what follows, and is not tried again. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
   the hook log where it would write instead.
 - **Version.** `build.rs` embeds `git rev-parse --short HEAD`, `-dirty` when
   tracked files had changes when it last ran (it reruns when HEAD moves or
@@ -494,7 +513,8 @@ waits for its own.
   `$POCKET_SPEAK_COMMIT` when set; `unknown` without git.
 
 - **Review fixes, 2026-12-12.** A `serve` that finds the lock held waits
-  up to 3 s for it, and a client whose reader ended with the lock free starts
+  up to 3 s for it (*30 s since 2026-12-15, ending early once the holder
+  answers: an exit that took longer than 3 s left no server*), and a client whose reader ended with the lock free starts
   one more: a read right after `quit` failed 2 of 3 times before (RAN by the
   reviewer). A lock that cannot be taken at all is an error, not "held". With
   no `XDG_RUNTIME_DIR` the run files go to `/run/user/UID` when it is ours and
@@ -599,6 +619,17 @@ are written aside and renamed in. Children are killed when the server returns an
 kernel (`PR_SET_PDEATHSIG`) if it dies; one that ends is restarted after
 2 s, doubling to 5 min, and three failures in a row are logged, then none
 until it recovers.
+
+*Since 2026-12-15:* `watching` is written only once both `wl-paste`s have
+reported what their selection holds, and removed when either ends, so a
+reader whose watchers cannot reach the compositor (started from a shell
+with `DISPLAY` but no `WAYLAND_DISPLAY`, an agent's, say) no longer claims
+to watch. A client starting the reader with no `WAYLAND_DISPLAY` passes it
+the one `wayland-N` socket in the runtime directory, when there is exactly
+one. `watching` counts only while the pid in it lives (a reader killed
+outright leaves it), and a reader that exits removes it only if it holds
+its own pid, after its watchers have stopped and before it lets the lock
+go, so it never removes the file of the reader that took over.
 
 **Run** (on a headless sway of our own, `WLR_BACKENDS=headless`, so the
 maintainer's selections were never touched; foot stood in for ghostty,

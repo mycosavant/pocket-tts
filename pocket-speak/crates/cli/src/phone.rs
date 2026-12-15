@@ -14,9 +14,13 @@
 //! holds the terminal, asked of that tmux server, since the hook's own
 //! environment may have none. Text past 32 KiB is cut to it (the app
 //! refuses more), at a character boundary. Finding no terminal is not an
-//! error. Nothing here can hold the hook up for long: a terminal nobody
-//! drains (a phone's SSH gone quiet) gets [`WRITE_LIMIT`] and no more, and
-//! tmux is asked with the same limit.
+//! error. Nothing here can hold the hook up for long: each terminal device
+//! is written at most once however many ancestors hold it (`/dev/tty`
+//! included), and one nobody drains (a phone's SSH gone quiet) gets
+//! [`WRITE_LIMIT`] and no more, and tmux is asked with the same limit. A
+//! terminal that took part of the sequence is not tried again, and is sent
+//! the sequence's end (best effort, [`END_LIMIT`]): an OSC left open would
+//! swallow what the terminal is sent next.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,9 @@ pub const MAX_BYTES: usize = 32 << 10;
 
 /// How long a write to a terminal, or a question to tmux, may take.
 pub const WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long ending a sequence a terminal took part of may take.
+const END_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The OSC for `text`, or None when there is nothing to say.
 pub fn osc(text: &str) -> Option<String> {
@@ -47,6 +54,13 @@ fn cut(text: &str) -> &str {
 /// `sequence` wrapped for tmux's passthrough.
 pub fn tmux_wrap(sequence: &str) -> String {
     format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
+}
+
+/// What ends a sequence cut off part way: BEL ends the OSC (the text is
+/// base64, so the cut cannot fall inside an escape there), and in tmux ST
+/// then ends the passthrough.
+fn end_of(tmux: bool) -> &'static str {
+    if tmux { "\x07\x1b\\" } else { "\x07" }
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -72,22 +86,43 @@ fn base64(bytes: &[u8]) -> String {
 /// `dry_run`, finds the terminal and writes nothing.
 pub fn send(text: &str, dry_run: bool) -> Option<String> {
     let sequence = osc(text)?;
+    // Devices already tried: an ancestor's terminal is often /dev/tty, or
+    // the one the ancestor below it held.
+    let mut tried = std::collections::HashSet::new();
     // The controlling terminal first.
     if let Ok(tty) = open_tty(Path::new("/dev/tty")) {
-        let tmux = controlling_pts().is_some_and(|name| in_tmux(std::process::id(), &name));
+        // /dev/tty is a device of its own to fstat: the terminal behind it
+        // is the one `controlling_pts` names.
+        let pts = controlling_pts();
+        if let Some(pts) = &pts
+            && let Ok(meta) = std::fs::metadata(pts)
+        {
+            tried.insert(Some(std::os::unix::fs::MetadataExt::rdev(&meta)));
+        }
+        let tmux = pts.is_some_and(|name| in_tmux(std::process::id(), &name));
         if let Some(done) = write_to(tty, &sequence, tmux, dry_run, Path::new("/dev/tty")) {
             return Some(done);
         }
     }
     for (holder, tty) in ancestor_terminals(std::os::unix::process::parent_id()) {
+        let Ok(file) = open_tty(&tty) else {
+            continue;
+        };
+        if !tried.insert(device(&file)) {
+            continue;
+        }
         let tmux = in_tmux(holder, &tty);
-        if let Ok(file) = open_tty(&tty)
-            && let Some(done) = write_to(file, &sequence, tmux, dry_run, &tty)
-        {
+        if let Some(done) = write_to(file, &sequence, tmux, dry_run, &tty) {
             return Some(done);
         }
     }
     None
+}
+
+/// The terminal device `file` is open on, whatever path opened it.
+fn device(file: &std::fs::File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| m.rdev())
 }
 
 /// Our controlling terminal's `/dev/pts/N`, from `/proc/self/stat`'s
@@ -140,27 +175,34 @@ fn write_to(
     } else {
         sequence.to_string()
     };
-    write_within(&mut file, bytes.as_bytes(), WRITE_LIMIT)
-        .ok()
-        .map(|()| how)
+    match write_within(&mut file, bytes.as_bytes(), WRITE_LIMIT) {
+        Ok(()) => Some(how),
+        Err((0, _)) => None,
+        Err((_, _)) => {
+            // Part went: end it, or the terminal swallows what comes next.
+            let _ = write_within(&mut file, end_of(tmux).as_bytes(), END_LIMIT);
+            None
+        }
+    }
 }
 
 /// Writes all of `bytes` to a non-blocking `file`, waiting for room at most
-/// `limit` in all.
+/// `limit` in all. Failing, says how many bytes went.
 fn write_within(
     file: &mut std::fs::File,
-    mut bytes: &[u8],
+    bytes: &[u8],
     limit: std::time::Duration,
-) -> std::io::Result<()> {
+) -> Result<(), (usize, std::io::Error)> {
     let deadline = std::time::Instant::now() + limit;
-    while !bytes.is_empty() {
-        match file.write(bytes) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
+    let mut written = 0;
+    while written < bytes.len() {
+        match file.write(&bytes[written..]) {
+            Ok(0) => return Err((written, std::io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return Err(std::io::ErrorKind::TimedOut.into());
+                    return Err((written, std::io::ErrorKind::TimedOut.into()));
                 }
                 let mut poll = libc::pollfd {
                     fd: fd_of(file),
@@ -171,7 +213,7 @@ fn write_within(
                 unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 1000) as i32) };
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err((written, e)),
         }
     }
     Ok(())
@@ -329,9 +371,52 @@ mod tests {
             &vec![b'x'; 1 << 20],
             std::time::Duration::from_millis(300),
         );
-        assert!(result.is_err());
+        // Some went before it filled: the caller knows to end the sequence.
+        assert!(matches!(result, Err((n, _)) if n > 0 && n < 1 << 20));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         drop(master);
+    }
+
+    #[test]
+    fn a_device_is_known_whatever_path_opened_it() {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills two descriptors we then own.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: both are ours, closed at the end.
+        let (master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let path = std::fs::read_link(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&slave)
+        ))
+        .unwrap();
+        let again = super::open_tty(&path).unwrap();
+        assert!(super::device(&again).is_some());
+        assert_eq!(super::device(&again), super::device(&slave));
+        // The master is another device.
+        assert_ne!(super::device(&master), super::device(&slave));
+    }
+
+    #[test]
+    fn a_cut_off_sequence_is_ended_for_its_terminal() {
+        use super::end_of;
+        let plain = osc("hi").unwrap();
+        assert!(plain.ends_with(end_of(false)));
+        assert!(tmux_wrap(&plain).ends_with(end_of(true)));
     }
 
     #[test]

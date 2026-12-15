@@ -356,10 +356,13 @@ fn a_lock_let_go_within_the_wait_is_taken() {
     use std::time::Duration;
     let dir = scratch("lock");
     let path = dir.join("server.lock");
-    let holder = take_lock(&path, Duration::ZERO).unwrap().unwrap();
+    let not_serving = || false;
+    let holder = take_lock(&path, Duration::ZERO, not_serving)
+        .unwrap()
+        .unwrap();
     // Held and not let go: no lock, after the wait.
     assert!(
-        take_lock(&path, Duration::from_millis(100))
+        take_lock(&path, Duration::from_millis(100), not_serving)
             .unwrap()
             .is_none()
     );
@@ -368,9 +371,63 @@ fn a_lock_let_go_within_the_wait_is_taken() {
         std::thread::sleep(Duration::from_millis(300));
         drop(holder);
     });
-    assert!(take_lock(&path, Duration::from_secs(3)).unwrap().is_some());
+    assert!(
+        take_lock(&path, Duration::from_secs(3), not_serving)
+            .unwrap()
+            .is_some()
+    );
     releaser.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lock_held_by_a_server_that_answers_is_not_waited_for() {
+    use super::take_lock;
+    let dir = scratch("lock-serving");
+    let path = dir.join("server.lock");
+    let _holder = take_lock(&path, Duration::ZERO, || false).unwrap().unwrap();
+    let started = Instant::now();
+    assert!(
+        take_lock(&path, Duration::from_secs(30), || true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_say_keeps_an_idle_server_up() {
+    let dir = scratch("idle");
+    let shared = shared(&dir);
+    let long_ago = Instant::now() - Duration::from_secs(60);
+    let active = || shared.inner.lock().unwrap().last_active;
+    shared.inner.lock().unwrap().last_active = long_ago;
+    for verb in ["status", "skip", "stop", "bogus"] {
+        respond(&shared, verb, "");
+        assert_eq!(active(), long_ago, "{verb} counted as activity");
+    }
+    respond(&shared, "say", "Read this.");
+    assert!(active() > long_ago);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_read_drops_only_what_waited_when_it_began() {
+    let mut queue = Queue::default();
+    queue.say(item("one"), Mode::Queue, 5);
+    queue.say(item("two"), Mode::Queue, 5);
+    start(&mut queue);
+    let began = queue.pushed;
+    // Accepted while the device was failing.
+    queue.say(item("three"), Mode::Queue, 5);
+    queue.drop_waiting_from_before(began);
+    assert_eq!(texts(&queue), ["three"]);
+    // Nothing new: all of it goes.
+    queue.say(item("four"), Mode::Queue, 5);
+    let began = queue.pushed;
+    queue.drop_waiting_from_before(began);
+    assert!(queue.waiting.is_empty());
 }
 
 #[test]
@@ -410,4 +467,25 @@ fn the_state_file_is_owner_only() {
         0o600
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reader_is_known_by_this_programs_name_however_installed() {
+    use super::comm_names;
+    use std::path::Path;
+    assert!(comm_names(
+        "pocket-speak",
+        Path::new("/usr/bin/pocket-speak")
+    ));
+    assert!(comm_names("ps-dev", Path::new("/tmp/ps-dev")));
+    // The kernel keeps 15 bytes of the name.
+    assert!(comm_names(
+        "pocket-speak-de",
+        Path::new("/x/pocket-speak-dev")
+    ));
+    assert!(!comm_names("bash", Path::new("/usr/bin/pocket-speak")));
+    assert!(!comm_names("", Path::new("/")));
+    // The test binary itself is alive by this rule.
+    assert!(super::reader_alive(u64::from(std::process::id())));
 }

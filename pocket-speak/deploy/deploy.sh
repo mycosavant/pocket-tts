@@ -27,25 +27,35 @@
 #
 # `status` prints each machine's installed binary, its running reader, and
 # whether either differs from REF's commit (on effatha, no tray running is
-# reported too). It installs and copies nothing; `pocket-speak status` may
-# rewrite the reader's state file.
+# reported too). A machine whose commit differs from REF's only outside
+# what the binary is built from (an upstream sync touching Python alone) is
+# "current". It installs nothing; it fetches REF into the deploy clone (see
+# below), and `pocket-speak status` may rewrite the reader's state file.
+#
+# The scripts a deploy runs, linux.sh and the windows.ps1 copied to effatha,
+# are REF's own, read from the deploy clone
+# ($XDG_STATE_HOME/pocket-speak-deploy/src, shared with linux.sh), not
+# whatever branch this file was run from.
 #
 # Proposed, not installed: drift.timer/drift.service beside this file run
-# `deploy.sh status --notify` hourly, which only sends a desktop note on
+# the deploy clone's `deploy.sh status --notify` hourly, which only sends a desktop note on
 # drift (not when a machine is merely unreachable); it never deploys.
 
 set -uo pipefail
 
-# feat/linux carries every pocket-speak change until the stacked PRs
-# (#29-#32) are merged; then this becomes main.
-DEFAULT_REF=feat/linux
+DEFAULT_REF=main
 REPO=https://github.com/mycosavant/pocket-tts
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 env_file=${XDG_CONFIG_HOME:-$HOME/.config}/pocket-speak/deploy.env
 # shellcheck disable=SC1090
 [[ -z ${EFFATHA_SSH:-} && -f $env_file ]] && . "$env_file"
 read -r -a effatha_ssh <<<"${EFFATHA_SSH:-}"
 win_dir='C:\dev\pocket-tts-deploy'
+clone=${XDG_STATE_HOME:-$HOME/.local/state}/pocket-speak-deploy/src
+# What the desk binary is built from (as in .github/workflows/android.yml).
+build_paths=(pocket-speak rust/src rust/Cargo.toml pocket_tts/config)
+# A Ctrl-C reaches the machine's script too, which rolls back by itself; this
+# stops the deploy going on to the next machine.
+trap 'echo "deploy.sh: interrupted" >&2; exit 130' INT TERM
 
 ref=${POCKET_SPEAK_DEPLOY_REF:-$DEFAULT_REF}
 cmd=deploy dry=() force=() notify=0 machines=()
@@ -82,6 +92,20 @@ else
 fi
 short=${commit:0:7}
 
+# REF's commit into the deploy clone, for its scripts and the drift check.
+if [[ ! -d $clone/.git ]]; then
+  mkdir -p "$(dirname "$clone")"
+  git clone --quiet --no-checkout "$REPO" "$clone" || { echo "deploy.sh: could not clone $REPO" >&2; exit 1; }
+fi
+git -C "$clone" fetch --quiet origin "$commit" || { echo "deploy.sh: could not fetch $short into $clone" >&2; exit 1; }
+scripts=$(mktemp -d)
+trap 'rm -rf "$scripts"' EXIT
+for f in linux.sh windows.ps1; do
+  git -C "$clone" show "$commit:pocket-speak/deploy/$f" >"$scripts/$f" 2>/dev/null ||
+    { echo "deploy.sh: $short has no pocket-speak/deploy/$f" >&2; exit 1; }
+done
+chmod +x "$scripts/linux.sh"
+
 on_effatha() {
   ssh -o ConnectTimeout=10 -o BatchMode=yes "${effatha_ssh[@]}" \
     "powershell -NoProfile -ExecutionPolicy Bypass -File $win_dir\\windows.ps1 $*" 2> >(grep -v -i 'post-quantum\|store now, decrypt\|openssh.com/pq' >&2)
@@ -96,7 +120,7 @@ copy_to_effatha() {
   done
   if ssh -o ConnectTimeout=10 -o BatchMode=yes "${effatha_ssh[@]}" \
     "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force '$win_dir' | Out-Null\"" >/dev/null 2>&1 &&
-    scp -q -o ConnectTimeout=10 -o BatchMode=yes "${opts[@]}" "$here/windows.ps1" "$target:${win_dir//\\//}/windows.ps1" \
+    scp -q -o ConnectTimeout=10 -o BatchMode=yes "${opts[@]}" "$scripts/windows.ps1" "$target:${win_dir//\\//}/windows.ps1" \
       2> >(grep -v -i 'post-quantum\|store now, decrypt\|openssh.com/pq' >&2); then
     return 0
   fi
@@ -109,24 +133,33 @@ names() {
   h=$(sed -n 's/.*(\([0-9a-f]*\)).*/\1/p' <<<"$1")
   ((${#h} >= 7)) && [[ $2 == "$h"* ]]
 }
+# Whether version $1's commit builds the same binary as commit $2: they differ
+# in nothing the binary is built from. False when the clone lacks that commit.
+same_build() {
+  local h
+  h=$(sed -n 's/.*(\([0-9a-f]*\)).*/\1/p' <<<"$1")
+  ((${#h} >= 7)) && [[ $h != *-dirty ]] || return 1
+  h=$(git -C "$clone" rev-parse --verify --quiet "$h^{commit}") || return 1
+  git -C "$clone" diff --quiet "$h" "$2" -- "${build_paths[@]}"
+}
 
 if [[ $cmd == status ]]; then
   drift=()
   printf '%-8s %-22s %-22s %s\n' machine installed reader "vs $ref ($short)"
   for m in "${machines[@]}"; do
     case $m in
-      hypha) line=$("$here/linux.sh" --status) ;;
+      hypha) line=$("$scripts/linux.sh" --status) ;;
       effatha) line=$(on_effatha -Status | tr -d '\r' | tail -n 1) || line= ;;
     esac
     installed=$(sed -n 's/^installed=\(.*\) reader=.*/\1/p' <<<"$line")
     reader=$(sed -n 's/.* reader=\(.*\)$/\1/p' <<<"$line")
     if [[ -z $line ]]; then
       verdict=UNREACHABLE  # not drift: the notifier stays quiet
-    elif ! names "$installed" "$commit"; then
+    elif ! names "$installed" "$commit" && ! same_build "$installed" "$commit"; then
       verdict=DRIFT; drift+=("$m has ${installed:-?}")
     elif [[ $m == effatha && $reader == none ]]; then
       verdict="NO TRAY (no keys)"; drift+=("$m has no tray running")
-    elif [[ $reader != none ]] && ! names "$reader" "$commit"; then
+    elif [[ $reader != none ]] && ! names "$reader" "$commit" && ! same_build "$reader" "$commit"; then
       verdict="DRIFT (reader is old: quit it)"; drift+=("$m's reader is $reader")
     else
       verdict=current
@@ -144,7 +177,7 @@ failed=()
 for m in "${machines[@]}"; do
   echo "== $m" >&2
   case $m in
-    hypha) "$here/linux.sh" --commit "$commit" "${dry[@]}" "${force[@]}" ;;
+    hypha) "$scripts/linux.sh" --commit "$commit" "${dry[@]}" "${force[@]}" ;;
     effatha)
       args=(-Commit "$commit")
       ((${#dry[@]})) && args+=(-DryRun)
@@ -153,6 +186,7 @@ for m in "${machines[@]}"; do
       ;;
   esac
   rc=$?
+  ((rc == 130)) && { echo "deploy.sh: interrupted on $m; stopping" >&2; exit 130; }
   ((rc == 0)) || failed+=("$m")
 done
 if ((${#failed[@]})); then
