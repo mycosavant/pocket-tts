@@ -360,20 +360,33 @@ impl Desk for WinDesk {
         });
         wake();
     }
+    /// On a short thread of its own in a single-threaded apartment, as
+    /// ShellExecute asks (the worker's is multithreaded, for UI Automation).
     fn open_folder(&mut self, path: &std::path::Path) {
         let verb = wide("open");
         let file = wide(&path.to_string_lossy());
-        // SAFETY: NUL-terminated strings for the call's duration.
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            // SAFETY: COM joined and left on this thread; NUL-terminated
+            // strings for the call's duration.
+            unsafe {
+                let joined =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                );
+                if joined {
+                    CoUninitialize();
+                }
+            }
+        });
     }
 }
 
@@ -673,8 +686,8 @@ impl Ui {
         self.refresh();
     }
 
-    /// Builds the menu, shows it at the cursor, and returns the action chosen.
-    fn menu(&mut self) -> Option<Action> {
+    /// Builds the menu, its command ids in `commands`; [`track`] shows it.
+    fn menu(&mut self) -> HMENU {
         self.commands.clear();
         let config = self.kit.config();
         let auto = self.kit.auto();
@@ -754,31 +767,48 @@ impl Ui {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, version.as_ptr());
             item(self, menu, 0, "Open the log folder", Action::OpenLogs);
             item(self, menu, 0, "Quit", Action::Quit);
-
-            let mut point = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut point);
-            // The menu closes when clicked away from only if the window is
-            // in the foreground (a documented quirk), hence the dance.
-            SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                point.x,
-                point.y,
-                0,
-                self.hwnd,
-                std::ptr::null(),
-            );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            let chosen = chosen as usize;
-            self.commands
-                .iter()
-                .find(|(id, _)| *id == chosen)
-                .map(|(_, action)| action.clone())
+            menu
         }
     }
+
+    /// The action of the menu command `chosen`.
+    fn command(&self, chosen: usize) -> Option<Action> {
+        self.commands
+            .iter()
+            .find(|(id, _)| *id == chosen)
+            .map(|(_, action)| action.clone())
+    }
 }
+
+/// Shows `menu` at the cursor, returns the command chosen (0: none), and
+/// destroys it. Called with the UI state not borrowed: the menu runs its
+/// own message loop, in which a wake or Explorer's TaskbarCreated must be
+/// handled as it comes.
+fn track(hwnd: HWND, menu: HMENU) -> usize {
+    // SAFETY: a menu made on this thread, shown and destroyed here.
+    unsafe {
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        // The menu closes when clicked away from only if the window is
+        // in the foreground (a documented quirk), hence the dance.
+        SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        chosen as usize
+    }
+}
+
+/// Whether the menu is up: a click on the icon meanwhile opens no second.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn act(hwnd: HWND, action: Action) {
     if action == Action::Quit {
@@ -807,12 +837,17 @@ unsafe extern "system" fn window_proc(
         }
         WM_TRAY => {
             let event = (lparam & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                // The menu runs its own message loop with the state borrowed:
-                // a wake meanwhile is caught up on after it closes.
-                if let Some(Some(action)) = with_ui(|ui| ui.menu()) {
-                    act(hwnd, action);
+            if (event == WM_RBUTTONUP || event == WM_LBUTTONUP)
+                && !MENU_OPEN.swap(true, Ordering::AcqRel)
+            {
+                // Built with the state borrowed, shown without: see `track`.
+                if let Some(menu) = with_ui(|ui| ui.menu()) {
+                    let chosen = track(hwnd, menu);
+                    if let Some(Some(action)) = with_ui(|ui| ui.command(chosen)) {
+                        act(hwnd, action);
+                    }
                 }
+                MENU_OPEN.store(false, Ordering::Release);
                 with_ui(|ui| ui.drain());
             }
             0
