@@ -492,7 +492,11 @@ waits for its own.
   port of warp-dev's `speak-to-phone.sh`: `/dev/tty`, else the first
   terminal on fd 0-2 up the ancestors (past a Claude Code `bg-pty-host`),
   tmux passthrough for a tmux pane, 32 KiB at most, cut at a character.
-  Terminals are opened with `O_NOCTTY`. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
+  Terminals are opened with `O_NOCTTY`. Each terminal device is written at
+  most once, however many ancestors hold it (`/dev/tty` included), with 1 s
+  for the write; one that took only part of the sequence is sent its end
+  (BEL, and ST in tmux; 200 ms at most) so the open OSC does not swallow
+  what follows, and is not tried again. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
   the hook log where it would write instead.
 - **Version.** `build.rs` embeds `git rev-parse --short HEAD`, `-dirty` when
   tracked files had changes when it last ran (it reruns when HEAD moves or
