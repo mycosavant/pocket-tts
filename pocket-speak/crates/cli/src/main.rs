@@ -5,12 +5,22 @@ macro_rules! log_fmt {
     ($($arg:tt)*) => { $crate::log(&format!($($arg)*)) };
 }
 
+// The tray drives the actions; on Linux the desk binds its keys itself.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod actions;
 mod caplog;
+mod hook;
 mod install;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod kit;
 #[cfg(windows)]
 mod pipe;
 mod playback;
+#[cfg(windows)]
+mod selection;
 mod serve;
+#[cfg(windows)]
+mod tray;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -21,7 +31,7 @@ use pocket_tts_engine::{Cancel, ChunkStats, Continuation, EndReason, Engine, Loa
 
 /// The desk's default: the largest model, which a desktop runs well faster
 /// than real time.
-const DEFAULT_MODEL: &str = "english_2026-10";
+pub const DEFAULT_MODEL: &str = "english_2026-10";
 
 const USAGE: &str = "\
 usage: pocket-speak [options] < text
@@ -34,6 +44,9 @@ usage: pocket-speak [options] < text
        pocket-speak say [--socket PATH] [--queue] [--source NAME] [--voice NAME]
                         [--model NAME] [--plain] [--id ID] [--wait MS] < text
        pocket-speak stop|skip|status|quit [--socket PATH]
+       pocket-speak hook claude [--home DIR] [--wsl-root ROOT] < hook-json
+       pocket-speak tray [--home DIR] [--no-keys | --stop]   (Windows)
+       pocket-speak selection [--window HWND [--probe | --key SECS]]  (Windows)
        pocket-speak device
 
 Reads text on stdin and plays it. With --out, writes a WAV instead.
@@ -70,6 +83,20 @@ is running or it is exiting; `say --wait MS` waits that long for one to
 come up. `say --id` names the text for the duplicate check.
 
 `device` prints the default output device and its format, without opening it.
+
+`hook claude` is Claude Code's Stop hook: it saves the reply to the kit's
+run/claude-last.md and, with auto-speak on, queues it on the reader, starting
+one if none runs. The kit is --home, else $POCKET_SPEAK_HOME, else
+%LOCALAPPDATA%\\pocket-speak (Windows) or $XDG_STATE_HOME/pocket-speak.
+From WSL, --wsl-root \"$(wslpath -w /)\" lets it read a Linux transcript path.
+
+`tray` (Windows) is the resident reader: the model kept loaded, the keys
+(F10 selection, Shift+F10 clipboard, Win+F10 last Claude reply, Win+Shift+F10
+auto-speak, Win+Alt+F10 its length), an icon with a menu, and notes. Its log
+is run/tray.log. `tray --stop` closes the kit's running tray. `selection`
+prints what UI Automation finds selected (in the focused window, or in
+--window HWND's tree); it never copies. `--key SECS` answers as F10 would,
+for --window's first text element, after watching the clipboard SECS seconds.
 ";
 
 struct Options {
@@ -91,7 +118,7 @@ struct Options {
     dry_run: bool,
 }
 
-fn default_model_dir(model: &str) -> PathBuf {
+pub fn default_model_dir(model: &str) -> PathBuf {
     if let Some(dir) = std::env::var_os("POCKET_TTS_MODEL_DIR") {
         return PathBuf::from(dir);
     }
@@ -219,6 +246,27 @@ fn main() -> ExitCode {
     } else if args.first().map(String::as_str) == Some("models") {
         println!("{}", install::list());
         Ok(())
+    } else if args.first().map(String::as_str) == Some("hook") {
+        args.remove(0);
+        match hook::parse_args(args) {
+            Ok(hook) => {
+                // Never fail Claude's turn, not even on a panic.
+                if std::panic::catch_unwind(|| hook::run(hook)).is_err() {
+                    log_fmt!("pocket-speak: hook: panicked");
+                }
+            }
+            Err(message) => {
+                // Never fail Claude's turn: say why, exit 0.
+                log_fmt!("pocket-speak: {message}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    } else if args.first().map(String::as_str) == Some("tray") {
+        args.remove(0);
+        windows_only::tray(args)
+    } else if args.first().map(String::as_str) == Some("selection") {
+        args.remove(0);
+        windows_only::selection(args)
     } else if args.first().map(String::as_str) == Some("device") {
         playback::describe_default_output().map(|line| println!("{line}"))
     } else if let Some(verb @ ("serve" | "say" | "stop" | "skip" | "status" | "quit")) =
@@ -242,6 +290,26 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(windows)]
+mod windows_only {
+    pub fn tray(args: Vec<String>) -> Result<(), String> {
+        crate::tray::run(crate::tray::parse_args(args)?)
+    }
+    pub fn selection(args: Vec<String>) -> Result<(), String> {
+        crate::selection::command(args)
+    }
+}
+
+#[cfg(not(windows))]
+mod windows_only {
+    pub fn tray(_args: Vec<String>) -> Result<(), String> {
+        Err("`tray` is Windows-only; on Linux the desk's bar and keys do its job".into())
+    }
+    pub fn selection(_args: Vec<String>) -> Result<(), String> {
+        Err("`selection` is Windows-only".into())
+    }
+}
+
 fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
     if verb != "serve" {
         return client(verb, args);
@@ -253,10 +321,7 @@ fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
     if let Some(path) = &options.log {
         match std::fs::File::create(path) {
             Ok(file) => {
-                let _ = LOG_FILE.set(std::sync::Mutex::new(caplog::Capped::new(
-                    file,
-                    caplog::LOG_MAX,
-                )));
+                set_log(Box::new(caplog::Capped::new(file, caplog::LOG_MAX)));
             }
             Err(e) => {
                 log_fmt!("pocket-speak: {}: {e}", path.display());
@@ -286,6 +351,7 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
         max_queue: 3,
         on_error: None,
         log: None,
+        events: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -554,9 +620,41 @@ impl From<String> for ReadError {
     }
 }
 
+/// Lets `command` outlive this process and anything waiting on it: no
+/// console window, its own process group, and (on Windows) our standard
+/// handles not inherited, so a Claude Code hook's pipes close when the hook
+/// exits, not when the reader does. The caller gives the child null stdio.
+/// Other inheritable handles, if any, would still pass.
+pub fn detach(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain FFI on our own standard handles; failure is harmless.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
 /// `serve --log`: where [`log`] writes instead of stderr.
-static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<caplog::Capped<std::fs::File>>> =
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<Box<dyn caplog::Sink>>> =
     std::sync::OnceLock::new();
+
+/// Sends [`log`] to `sink` for the rest of the process (the first call wins).
+pub fn set_log(sink: Box<dyn caplog::Sink>) {
+    let _ = LOG_FILE.set(std::sync::Mutex::new(sink));
+}
 
 /// Prints a line on stderr, or to `serve --log`'s capped file, and never
 /// panics: the server outlives whatever started it, and a closed stderr must

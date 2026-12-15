@@ -56,6 +56,24 @@ pub struct ServeOptions {
     pub on_error: Option<String>,
     /// Where diagnostics go, capped at `caplog::LOG_MAX`; None: stderr.
     pub log: Option<PathBuf>,
+    /// Told of each state change and failed read, in process: the tray's
+    /// icon and notes. Called with the queue's lock held, so it must not
+    /// block (the tray sends on a channel and posts a message).
+    pub events: Option<Events>,
+}
+
+pub type Events = Arc<dyn Fn(Event<'_>) + Send + Sync>;
+
+/// What [`ServeOptions::events`] hears. Only the tray (Windows) listens.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Event<'a> {
+    /// The model is loaded and the pipe or socket is listening.
+    Ready,
+    /// The state as `--state` would write it.
+    State { speaking: bool, queued: usize },
+    /// A read failed with this message.
+    Failed(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +173,13 @@ struct Shared {
     inner: Mutex<Inner>,
     wake: Condvar,
     options: ServeOptions,
+    /// Set when the reader has ended: the listener stops, so the tray can
+    /// start a new server in the same process (a pipe it still held would
+    /// refuse the new one's first instance).
+    stopped: std::sync::atomic::AtomicBool,
+    /// Requests being answered: each holds a pipe instance on Windows.
+    #[cfg_attr(unix, allow(dead_code))]
+    open: std::sync::atomic::AtomicUsize,
 }
 
 pub fn serve(options: ServeOptions) -> Result<(), String> {
@@ -194,6 +219,8 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         }),
         wake: Condvar::new(),
         options,
+        stopped: std::sync::atomic::AtomicBool::new(false),
+        open: std::sync::atomic::AtomicUsize::new(0),
     });
 
     // The model loads before the socket exists, so a client that can connect
@@ -209,7 +236,24 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         Err(_) => return Err("the reader thread died while loading".into()),
     }
 
-    listen(&shared)?;
+    let listener = match listen(&shared) {
+        Ok(listener) => listener,
+        Err(e) => {
+            // The loaded reader would otherwise wait for work forever: in the
+            // tray, which retries, one leaked model per attempt.
+            shared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quitting = true;
+            shared.wake.notify_all();
+            let _ = reader.join();
+            return Err(e);
+        }
+    };
+    if let Some(events) = &shared.options.events {
+        events(Event::Ready);
+    }
     write_state(&shared, &shared.inner.lock().unwrap());
     if reader.join().is_err() {
         // A panic mid-read would leave the state saying "speaking" for good.
@@ -219,20 +263,44 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         inner.last_error = Some("the reader thread panicked".into());
         write_state(&shared, &inner);
     }
+    shared
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Release);
+    stop_listening(&shared, listener);
     let _ = std::fs::remove_file(&shared.options.socket);
     drop(lock);
     Ok(())
 }
 
+/// The process is about to exit: the listener goes with it.
+#[cfg(unix)]
+fn stop_listening(_shared: &Shared, _listener: std::thread::JoinHandle<()>) {}
+
+/// Wakes the listener with a connection of our own, so it sees `stopped`
+/// and closes its pipe instance, and waits up to 2 s for it and for the
+/// requests being answered (each holds an instance). A client stalled past
+/// that keeps its instance, and a new server's bind fails until it goes.
+#[cfg(windows)]
+fn stop_listening(shared: &Shared, listener: std::thread::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    let _ = crate::pipe::connect(&shared.options.socket, Duration::ZERO);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(listener.is_finished() && shared.open.load(Ordering::Acquire) == 0)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Binds the socket and answers it on a thread, one request at a time: each
 /// read times out in 5 s, so a client that stalls cannot hold the rest up.
 #[cfg(unix)]
-fn listen(shared: &Arc<Shared>) -> Result<(), String> {
+fn listen(shared: &Arc<Shared>) -> Result<std::thread::JoinHandle<()>, String> {
     let socket = &shared.options.socket;
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
-    std::thread::spawn({
+    Ok(std::thread::spawn({
         let shared = shared.clone();
         move || {
             for stream in listener.incoming().flatten() {
@@ -244,25 +312,34 @@ fn listen(shared: &Arc<Shared>) -> Result<(), String> {
                 }
             }
         }
-    });
-    Ok(())
+    }))
 }
 
 /// Binds the pipe and answers each client on its own thread: a pipe read has
 /// no timeout, so a stalled client may only hold up its own thread.
 #[cfg(windows)]
-fn listen(shared: &Arc<Shared>) -> Result<(), String> {
+fn listen(shared: &Arc<Shared>) -> Result<std::thread::JoinHandle<()>, String> {
     let socket = &shared.options.socket;
     let mut listener = crate::pipe::Listener::bind(socket)
         .map_err(|e| format!("{}: {e}", crate::pipe::pipe_name(socket)))?;
-    std::thread::spawn({
+    Ok(std::thread::spawn({
         let shared = shared.clone();
         move || {
-            loop {
+            let stopped = || shared.stopped.load(std::sync::atomic::Ordering::Acquire);
+            while !stopped() {
                 match listener.accept() {
+                    Ok(_) if stopped() => break,
                     Ok(connection) => {
                         let shared = shared.clone();
-                        std::thread::spawn(move || handle(&shared, connection));
+                        shared
+                            .open
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        std::thread::spawn(move || {
+                            let _ = handle(&shared, connection);
+                            shared
+                                .open
+                                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        });
                     }
                     Err(e) => {
                         log(&format!("pocket-speak: pipe: {e}"));
@@ -271,8 +348,7 @@ fn listen(shared: &Arc<Shared>) -> Result<(), String> {
                 }
             }
         }
-    });
-    Ok(())
+    }))
 }
 
 /// Reads one request: the header line, then the body. A header with
@@ -452,6 +528,9 @@ fn reader(shared: Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
             }
             let e = error.to_string();
             inner.last_error = Some(e.clone());
+            if let Some(events) = &options.events {
+                events(Event::Failed(&e));
+            }
             if let Some(command) = &options.on_error {
                 let _ = on_error_command(command, &e)
                     .stdin(std::process::Stdio::null())
@@ -534,9 +613,10 @@ fn play(
     if chunks.is_empty() {
         return Ok(());
     }
+    let started = Instant::now();
     let mut player = playback::Player::open(engine.sample_rate()).map_err(ReadError::Audio)?;
     player.set_cancel(cancel.clone());
-    match read_chunks(
+    let ended = read_chunks(
         engine,
         voice,
         &chunks,
@@ -545,7 +625,21 @@ fn play(
         Some(&mut player),
         None,
         false,
-    )? {
+    );
+    // Only the tray logs it: a Linux reader's log is capped over its life.
+    if let Some(first) = player.first_audio().filter(|_| options.events.is_some()) {
+        log(&format!(
+            "pocket-speak: read ({}, {} chars): first audio {} ms after it started",
+            if item.source.is_empty() {
+                "-"
+            } else {
+                &item.source
+            },
+            item.text.chars().count(),
+            first.duration_since(started).as_millis()
+        ));
+    }
+    match ended? {
         Ended::Cancelled => Ok(()),
         Ended::Done => match player.finish() {
             Ok(()) | Err(playback::PlayError::Cancelled) => Ok(()),
@@ -582,6 +676,12 @@ fn state_json(inner: &Inner) -> String {
 
 /// Rewritten in place, not replaced: a watcher on the file keeps its watch.
 fn write_state(shared: &Shared, inner: &Inner) {
+    if let Some(events) = &shared.options.events {
+        events(Event::State {
+            speaking: inner.queue.playing.is_some() || !inner.queue.waiting.is_empty(),
+            queued: inner.queue.waiting.len(),
+        });
+    }
     if let Some(path) = &shared.options.state {
         let _ = std::fs::write(path, state_json(inner) + "\n");
     }
