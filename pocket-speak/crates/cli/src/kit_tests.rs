@@ -57,3 +57,32 @@ fn a_kit_root_has_one_spelling() {
         assert_eq!(root(r"C:\"), std::path::PathBuf::from(r"C:\"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_write_replaces_a_link_planted_at_its_temp_name_and_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("kit-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    let target = dir.join("claude-last.md");
+    let temp = dir.join(format!("claude-last.md.{}", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &temp).unwrap();
+    super::write_atomic(&target, b"reply\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "reply\n");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_relative_home_is_made_absolute() {
+    let kit = super::Kit::locate(Some("rel-kit".into())).unwrap();
+    assert!(kit.root.is_absolute());
+    assert_eq!(kit.home.as_deref(), Some(kit.root.as_path()));
+}

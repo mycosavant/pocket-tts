@@ -5,17 +5,21 @@ macro_rules! log_fmt {
     ($($arg:tt)*) => { $crate::log(&format!($($arg)*)) };
 }
 
-// The tray drives the actions; on Linux the desk binds its keys itself.
+// The key table is the tray's; on Linux the desk binds its keys itself.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod actions;
 mod caplog;
+mod cli;
+mod doctor;
 mod hook;
 mod install;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod kit;
+#[cfg(target_os = "linux")]
+mod phone;
 #[cfg(windows)]
 mod pipe;
 mod playback;
+mod reader;
 #[cfg(windows)]
 mod selection;
 mod serve;
@@ -43,8 +47,13 @@ usage: pocket-speak [options] < text
                           [--threads N] [--float]
        pocket-speak say [--socket PATH] [--queue] [--source NAME] [--voice NAME]
                         [--model NAME] [--plain] [--id ID] [--wait MS] < text
-       pocket-speak stop|skip|status|quit [--socket PATH]
+       pocket-speak stop|skip|status|quit [--socket PATH | --home DIR]
+       pocket-speak read|toggle selection|clipboard|claude|- [--home DIR]
+       pocket-speak auto [on|off|toggle] | auto-length [paragraph|full|toggle]
+       pocket-speak voice [list|ID]
+       pocket-speak version | doctor
        pocket-speak hook claude [--home DIR] [--wsl-root ROOT] < hook-json
+       pocket-speak phone [--dry-run] [FILE]                (Linux)
        pocket-speak tray [--home DIR] [--no-keys | --stop]   (Windows)
        pocket-speak selection [--window HWND [--probe | --key SECS]]  (Windows)
        pocket-speak device
@@ -72,9 +81,9 @@ given); `models` lists the models on offer and their languages.
                       exit without loading the model
 
 `serve` keeps the model loaded and reads what `say` sends it, over a Unix
-socket ($XDG_RUNTIME_DIR/pocket-speak/socket unless --socket; on Windows a
-named pipe named after %LOCALAPPDATA%\\pocket-speak\\run\\server.sock or
---socket). `--log` sends its diagnostics to PATH, capped at 64 KiB; with
+socket (the kit's run/server.sock unless --socket; on Windows a named pipe
+named after that path). `--log` sends its diagnostics to PATH, rotated to
+PATH.old past 64 KiB, so at most 128 KiB; with
 `--on-error` on Windows, the message is in %POCKET_SPEAK_ERROR%. `say` cuts off
 what is playing unless --queue, which waits its turn (at most --max-queue,
 default 3, wait). `stop` ends the read and empties the queue; `skip` ends the
@@ -84,10 +93,22 @@ come up. `say --id` names the text for the duplicate check.
 
 `device` prints the default output device and its format, without opening it.
 
+`read` and `toggle` read the selection (on Linux Wayland's primary
+selection), the clipboard, Claude's last reply, or stdin through the kit's
+reader, starting it if none runs; `toggle` stops a read in progress
+instead. The reader stays loaded until `quit` (`idle_exit=SECS` in the
+config to let it go). `auto` and `auto-length` set or print auto-speak of
+Claude replies; `voice` prints, lists or switches the voice. `status`
+prints the reader's state as JSON (exit 3, and `server` false, with none
+running). `doctor` checks the model, voice, reader, keys and hook. The kit's
+files are listed under `hook claude` below.
+
 `hook claude` is Claude Code's Stop hook: it saves the reply to the kit's
-run/claude-last.md and, with auto-speak on, queues it on the reader, starting
-one if none runs. The kit is --home, else $POCKET_SPEAK_HOME, else
-%LOCALAPPDATA%\\pocket-speak (Windows) or $XDG_STATE_HOME/pocket-speak.
+run/claude-last.md, sends it to the phone's terminal with `phone=on` (Linux),
+and, with auto-speak on, queues it on the reader, starting one if none runs.
+The kit is --home, else $POCKET_SPEAK_HOME, else %LOCALAPPDATA%\\pocket-speak
+(Windows); on Linux the config in $XDG_CONFIG_HOME/pocket-speak, auto-speak
+in $XDG_STATE_HOME/pocket-speak, the rest in $XDG_RUNTIME_DIR/pocket-speak.
 From WSL, --wsl-root \"$(wslpath -w /)\" lets it read a Linux transcript path.
 
 `tray` (Windows) is the resident reader: the model kept loaded, the keys
@@ -267,6 +288,16 @@ fn main() -> ExitCode {
     } else if args.first().map(String::as_str) == Some("selection") {
         args.remove(0);
         windows_only::selection(args)
+    } else if let Some(verb) = args
+        .first()
+        .filter(|v| cli::VERBS.contains(&v.as_str()))
+        .cloned()
+    {
+        args.remove(0);
+        return cli::run(&verb, args);
+    } else if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("pocket-speak {}", version());
+        Ok(())
     } else if args.first().map(String::as_str) == Some("device") {
         playback::describe_default_output().map(|line| println!("{line}"))
     } else if let Some(verb @ ("serve" | "say" | "stop" | "skip" | "status" | "quit")) =
@@ -319,10 +350,8 @@ fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
         Err(message) => return usage_error(&message),
     };
     if let Some(path) = &options.log {
-        match std::fs::File::create(path) {
-            Ok(file) => {
-                set_log(Box::new(caplog::Capped::new(file, caplog::LOG_MAX)));
-            }
+        match caplog::Rotating::open(path, caplog::LOG_MAX) {
+            Ok(log) => set_log(Box::new(log)),
             Err(e) => {
                 log_fmt!("pocket-speak: {}: {e}", path.display());
                 return ExitCode::FAILURE;
@@ -340,7 +369,7 @@ fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
 
 fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
     let mut options = serve::ServeOptions {
-        socket: serve::default_socket().unwrap_or_default(),
+        socket: default_socket().unwrap_or_default(),
         state: None,
         idle_exit: None,
         model: DEFAULT_MODEL.to_string(),
@@ -393,7 +422,8 @@ fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
 /// `say`, `stop`, `skip`, `status`, `quit`: one request to a running server.
 /// Exits 3 when there is none.
 fn client(verb: &str, args: Vec<String>) -> ExitCode {
-    let mut socket = serve::default_socket();
+    let mut socket = None;
+    let mut home = None;
     let mut header = verb.to_string();
     let mut wait = std::time::Duration::ZERO;
     let mut args = args.into_iter();
@@ -402,6 +432,10 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
         let field = match (verb, arg.as_str()) {
             (_, "--socket") => value("--socket").map(|v| {
                 socket = Some(PathBuf::from(v));
+                None
+            }),
+            (_, "--home") => value("--home").map(|v| {
+                home = Some(PathBuf::from(v));
                 None
             }),
             ("say", "--queue") => Ok(Some(("mode", "queue".to_string()))),
@@ -423,7 +457,15 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
             Err(message) => return usage_error(&message),
         }
     }
-    let Some(socket) = socket else {
+    // Without --socket, the kit's reader.
+    let kit = match socket {
+        Some(_) => None,
+        None => match kit::Kit::locate(home) {
+            Ok(kit) => Some(kit),
+            Err(e) => return usage_error(&e),
+        },
+    };
+    let Some(socket) = socket.or_else(|| kit.as_ref().map(kit::Kit::socket)) else {
         return usage_error(NO_SOCKET);
     };
     let mut body = String::new();
@@ -458,7 +500,15 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
             }
         },
         Err(serve::ClientError::NoServer) => {
-            log_fmt!("pocket-speak: no server on {}", socket.display());
+            if verb == "status"
+                && let Some(kit) = &kit
+            {
+                // For a bar: the state as it stands, a dead reader's reset.
+                let _ = kit.ensure_run_dir();
+                println!("{}", serve::settle_state(&kit.state_file()));
+            } else {
+                log_fmt!("pocket-speak: no server on {}", socket.display());
+            }
             ExitCode::from(3)
         }
         Err(serve::ClientError::Other(message)) => {
@@ -471,8 +521,36 @@ fn client(verb: &str, args: Vec<String>) -> ExitCode {
 const NO_SOCKET: &str = if cfg!(windows) {
     "--socket is needed when LOCALAPPDATA is unset"
 } else {
-    "--socket is needed when XDG_RUNTIME_DIR is unset"
+    "--socket is needed when HOME is unset"
 };
+
+/// The kit's socket: `--home`'s, `$POCKET_SPEAK_HOME`'s, or the platform's.
+fn default_socket() -> Option<PathBuf> {
+    kit::Kit::locate(None).ok().map(|kit| kit.socket())
+}
+
+/// `0.1.0 (60b43ff)`: the package version and the commit built, with
+/// `-dirty` when the tree had changes (as of the build script's last run).
+pub fn version() -> &'static str {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("POCKET_SPEAK_COMMIT"),
+        ")"
+    )
+}
+
+/// `program`'s path on `$PATH`, if it is there.
+#[cfg(not(windows))]
+pub fn path_lookup(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
 
 fn usage_error(message: &str) -> ExitCode {
     if !message.is_empty() {
@@ -621,7 +699,7 @@ impl From<String> for ReadError {
 }
 
 /// Lets `command` outlive this process and anything waiting on it: no
-/// console window, its own process group, and (on Windows) our standard
+/// console window, its own process group (on Unix its own session), and (on Windows) our standard
 /// handles not inherited, so a Claude Code hook's pipes close when the hook
 /// exits, not when the reader does. The caller gives the child null stdio.
 /// Other inheritable handles, if any, would still pass.
@@ -643,7 +721,18 @@ pub fn detach(command: &mut std::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // SAFETY: setsid is async-signal-safe; nothing else runs between
+        // fork and exec. A session of its own: no controlling terminal, and
+        // no signal sent to the caller's group (a hook killed on its
+        // timeout, a closed terminal) reaches it.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 }
 

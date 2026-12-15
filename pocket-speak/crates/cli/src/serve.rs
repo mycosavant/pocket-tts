@@ -54,7 +54,7 @@ pub struct ServeOptions {
     pub quantize: bool,
     pub max_queue: usize,
     pub on_error: Option<String>,
-    /// Where diagnostics go, capped at `caplog::LOG_MAX`; None: stderr.
+    /// Where diagnostics go, rotated past `caplog::LOG_MAX`; None: stderr.
     pub log: Option<PathBuf>,
     /// Told of each state change and failed read, in process: the tray's
     /// icon and notes. Called with the queue's lock held, so it must not
@@ -199,16 +199,10 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     // Not truncated: on Windows truncating a file another process has locked
     // fails, and the loser of a race must see the lock, not an error.
     let lock_path = options.socket.with_extension("lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    if lock.try_lock().is_err() {
+    let Some(lock) = take_lock(&lock_path, LOCK_WAIT)? else {
         // Not an error: two clients raced to start one, and the other won.
         return Ok(());
-    }
+    };
 
     let shared = Arc::new(Shared {
         inner: Mutex::new(Inner {
@@ -270,6 +264,39 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     let _ = std::fs::remove_file(&shared.options.socket);
     drop(lock);
     Ok(())
+}
+
+/// How long a server that finds the lock held waits for it: a reader that
+/// is exiting (`quit`, idle) holds it until it has gone, and a client that
+/// came in that window must get a new reader, not none.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// Takes the lock beside the socket, waiting up to `wait` for a holder to
+/// let go. None: another server holds it. A lock that cannot be taken at
+/// all (a file system without locks) is an error, not "held". Not
+/// truncated: on Windows truncating a file another process has locked
+/// fails, and the loser of a race must see the lock, not an error.
+pub(crate) fn take_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: cannot lock: {e}", path.display()));
+            }
+        }
+    }
 }
 
 /// The process is about to exit: the listener goes with it.
@@ -626,8 +653,9 @@ fn play(
         None,
         false,
     );
-    // Only the tray logs it: a Linux reader's log is capped over its life.
-    if let Some(first) = player.first_audio().filter(|_| options.events.is_some()) {
+    // Every reader logs it: logs rotate now (a Linux reader's was capped
+    // for its life until 2026-12-12, and kept quiet to save it).
+    if let Some(first) = player.first_audio() {
         log(&format!(
             "pocket-speak: read ({}, {} chars): first audio {} ms after it started",
             if item.source.is_empty() {
@@ -660,12 +688,13 @@ fn state_json(inner: &Inner) -> String {
         None => ("idle", String::new(), ""),
     };
     let mut json = format!(
-        "{{\"state\":{},\"text\":{},\"source\":{},\"queued\":{},\"server\":true,\"pid\":{}",
+        "{{\"state\":{},\"text\":{},\"source\":{},\"queued\":{},\"server\":true,\"pid\":{},\"version\":{}",
         quote(state),
         quote(&text),
         quote(source),
         inner.queue.waiting.len(),
         std::process::id(),
+        quote(crate::version()),
     );
     if let Some(error) = &inner.last_error {
         json.push_str(&format!(",\"error\":{}", quote(error)));
@@ -683,8 +712,18 @@ fn write_state(shared: &Shared, inner: &Inner) {
         });
     }
     if let Some(path) = &shared.options.state {
-        let _ = std::fs::write(path, state_json(inner) + "\n");
+        let _ = write_private(path, &(state_json(inner) + "\n"));
     }
+}
+
+/// Rewrites `path` in place (a watcher keeps its watch), made owner-only
+/// on Unix when new: it holds the start of what is being read.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 fn quote(text: &str) -> String {
@@ -747,6 +786,22 @@ pub enum ClientError {
     Other(String),
 }
 
+/// `body` cut (at a character) so the request fits the server's
+/// [`MAX_REQUEST`]: past it the server stops reading, and on Windows a
+/// client still writing into the full pipe would wait for good.
+pub(crate) fn fit_body<'a>(header: &str, body: &'a str) -> &'a str {
+    // The header, its newline, and the ` length=N` a Windows client adds.
+    let room = (MAX_REQUEST as usize).saturating_sub(header.len() + 32);
+    if body.len() <= room {
+        return body;
+    }
+    let mut end = room;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
 /// Sends one request and returns the reply line.
 #[cfg(unix)]
 pub fn request(
@@ -755,6 +810,7 @@ pub fn request(
     body: &str,
     wait: Duration,
 ) -> Result<String, ClientError> {
+    let body = fit_body(header, body);
     let started = Instant::now();
     let mut stream = loop {
         match UnixStream::connect(socket) {
@@ -795,6 +851,7 @@ pub fn request(
     body: &str,
     wait: Duration,
 ) -> Result<String, ClientError> {
+    let body = fit_body(header, body);
     let name = crate::pipe::pipe_name(socket);
     let mut pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
         crate::pipe::ConnectError::NoServer => ClientError::NoServer,
@@ -808,23 +865,64 @@ pub fn request(
     Ok(reply.trim_end().to_string())
 }
 
-/// `$XDG_RUNTIME_DIR/pocket-speak/socket`.
-#[cfg(unix)]
-pub fn default_socket() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(|dir| PathBuf::from(dir).join("pocket-speak").join("socket"))
+/// The state file as it stands when no reader answers: one a reader left
+/// saying `speaking` when it died (killed mid-read, or its process scope
+/// stopped) is rewritten idle with the reason, so a bar does not show it
+/// reading for good. Missing or unreadable, the idle state, written. Returns
+/// the JSON, with `"server":false`.
+pub fn settle_state(path: &Path) -> String {
+    settle_state_with(path, reader_alive)
 }
 
-/// `%LOCALAPPDATA%\pocket-speak\run\server.sock`: not a file, but the
-/// address the pipe's name is made from and where the lock file goes.
-#[cfg(windows)]
-pub fn default_socket() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|dir| {
-        PathBuf::from(dir)
-            .join("pocket-speak")
-            .join("run")
-            .join("server.sock")
-    })
+fn settle_state_with(path: &Path, reader_alive: fn(u64) -> bool) -> String {
+    let idle = |error: Option<&str>| {
+        let mut json = format!(
+            "{{\"state\":\"idle\",\"text\":\"\",\"source\":\"\",\"queued\":0,\"server\":false,\"version\":{}",
+            quote(crate::version())
+        );
+        if let Some(error) = error {
+            json.push_str(&format!(",\"error\":{}", quote(error)));
+        }
+        json.push('}');
+        json
+    };
+    let Some(state) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        // Written, so a bar can watch the file before any reader runs.
+        let json = idle(None);
+        let _ = write_private(path, &format!("{json}\n"));
+        return json;
+    };
+    let busy = state.get("state").and_then(|s| s.as_str()) != Some("idle");
+    let pid = state.get("pid").and_then(|p| p.as_u64());
+    if busy && !pid.is_some_and(reader_alive) {
+        let json = idle(Some("the reader exited mid-read"));
+        let _ = write_private(path, &format!("{json}\n"));
+        return json;
+    }
+    // Idle, or a reader that is alive but did not answer (busy): as it is,
+    // marked as not answering.
+    let mut state = state;
+    if let Some(object) = state.as_object_mut() {
+        object.insert("server".into(), serde_json::Value::Bool(false));
+    }
+    state.to_string()
+}
+
+/// Whether `pid` is a pocket-speak process.
+#[cfg(target_os = "linux")]
+fn reader_alive(pid: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .is_ok_and(|comm| comm.trim_end() == "pocket-speak")
+}
+
+/// Elsewhere a reader's life is not looked into (the Windows tray resets
+/// its own state when it restarts its reader).
+#[cfg(not(target_os = "linux"))]
+fn reader_alive(_pid: u64) -> bool {
+    true
 }
 
 #[cfg(test)]

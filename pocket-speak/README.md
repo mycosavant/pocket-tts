@@ -21,18 +21,24 @@ announcement is in the model's language ("Tableau, 2 lignes."), and the app
 does the same.
 
 A long-running reader keeps the model loaded and takes text over a Unix socket
-(Linux and macOS): a read starts sooner, a reply can wait its turn instead of
-cutting off the one playing, and `stop` and `skip` work from anywhere.
+(a named pipe on Windows): a read starts sooner, a reply can wait its turn
+instead of cutting off the one playing, and `stop` and `skip` work from
+anywhere. The desk commands start it when none is running and leave it
+loaded; on Windows `pocket-speak tray` is the reader, the keys and an icon.
 [docs/server.md](docs/server.md) has the design.
 
 ```
-pocket-speak serve --idle-exit 900 &        # loads the model, then listens
-echo "First reply." | pocket-speak say --queue
-echo "Second reply, after the first." | pocket-speak say --queue
+pocket-speak toggle selection               # read the selection, or stop (F10 on the desk)
+pocket-speak read clipboard                 # or claude (the last reply), or - (stdin)
+pocket-speak auto toggle                    # read each Claude reply as it lands
 pocket-speak skip                           # on to the next; stop also empties the queue
 pocket-speak status                         # {"state":"speaking","text":...,"queued":0,...}
+pocket-speak doctor                         # model, voice, reader, keys, Stop hook
 pocket-speak --dry-run < reply.md           # what would be read, chunk by chunk
 ```
+
+Claude Code's Stop hook is `pocket-speak hook claude`. The lower-level
+`serve`, `say [--queue]` and `quit` are what those commands use.
 
 A device that goes away mid-read (PipeWire restarting, a headset
 reconnecting) is reopened for up to 15 s, and the sentence that was cut off is

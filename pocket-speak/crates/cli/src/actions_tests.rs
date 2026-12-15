@@ -24,7 +24,7 @@ fn kit(name: &str) -> Kit {
     let root = std::env::temp_dir().join(format!("actions-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("run")).unwrap();
-    Kit { root }
+    Kit::at(root)
 }
 
 #[test]

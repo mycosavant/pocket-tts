@@ -51,6 +51,10 @@ pub enum Action {
     AutoToggle,
     /// Auto-speak reads whole replies, or the first paragraph.
     AutoLengthToggle,
+    /// Auto-speak on (true) or off.
+    SetAuto(bool),
+    /// Auto-speak reads whole replies (true) or the first paragraph.
+    SetAutoLength(bool),
     /// Switch to this voice id (from voices.tsv) and play a sample.
     Voice(String),
     OpenLogs,
@@ -121,6 +125,11 @@ pub trait Desk {
     /// A note for the person: a tray balloon, a toast.
     fn note(&mut self, title: &str, body: &str);
     fn open_folder(&mut self, path: &std::path::Path);
+    /// Whether a read starts the reader when none answers (a command line
+    /// client), or waits for one (the tray, whose reader is its own).
+    fn starts_reader(&self) -> bool {
+        false
+    }
 }
 
 /// How recent a copy must be to stand in for a terminal's selection.
@@ -148,88 +157,94 @@ pub fn is_terminal(how: &str) -> bool {
 /// before it listens).
 const READER_WAIT: Duration = Duration::from_secs(20);
 
-/// Carries out `action`. `Quit` is the caller's.
-pub fn perform(kit: &Kit, desk: &mut dyn Desk, action: &Action) {
+/// Carries out `action`; false when it failed or found nothing to read
+/// (the person has had a note saying why). `Quit` is the caller's.
+pub fn perform(kit: &Kit, desk: &mut dyn Desk, action: &Action) -> bool {
     let started = std::time::Instant::now();
     match action {
         Action::Toggle(source) => {
             if speaking(kit) {
-                request(kit, desk, "stop", "");
+                control(kit, desk, "stop")
             } else {
-                read(kit, desk, *source, started);
+                read(kit, desk, *source, started)
             }
         }
         Action::Read(source) => read(kit, desk, *source, started),
-        Action::Stop => {
-            request(kit, desk, "stop", "");
-        }
-        Action::Skip => {
-            request(kit, desk, "skip", "");
-        }
-        Action::AutoToggle => {
-            let on = !kit.auto();
-            if let Err(e) = kit.set_auto(on) {
-                desk.note("Auto-speak not changed", &e);
-                return;
-            }
-            if !on && speaking(kit) {
-                request(kit, desk, "stop", "");
-            }
-            desk.note(
-                if on {
-                    "Auto-speak on"
-                } else {
-                    "Auto-speak off"
-                },
-                "",
-            );
-        }
-        Action::AutoLengthToggle => {
-            let full = !kit.config().auto_full();
-            if let Err(e) = kit.set("auto_length", if full { "full" } else { "paragraph" }) {
-                desk.note("Auto-speak length not changed", &e);
-                return;
-            }
-            desk.note(
-                if full {
-                    "Auto-speak reads whole replies"
-                } else {
-                    "Auto-speak reads the first paragraph"
-                },
-                "",
-            );
-        }
+        Action::Stop => control(kit, desk, "stop"),
+        Action::Skip => control(kit, desk, "skip"),
+        Action::AutoToggle => set_auto(kit, desk, !kit.auto()),
+        Action::SetAuto(on) => set_auto(kit, desk, *on),
+        Action::AutoLengthToggle => set_auto_length(kit, desk, !kit.config().auto_full()),
+        Action::SetAutoLength(full) => set_auto_length(kit, desk, *full),
         Action::Voice(id) => {
             let Some((_, name)) = kit.voices().into_iter().find(|(v, _)| v == id) else {
                 desk.note("Unknown voice", &format!("{id} is not in voices.tsv"));
-                return;
+                return false;
             };
             if let Err(e) = kit.set("voice", id) {
                 desk.note("Voice not changed", &e);
-                return;
+                return false;
             }
-            say(kit, desk, "voice", &format!("This is {name}."), started);
+            say(kit, desk, "voice", &format!("This is {name}."), started)
         }
-        Action::OpenLogs => desk.open_folder(&kit.run_dir()),
-        Action::Quit => {}
+        Action::OpenLogs => {
+            desk.open_folder(&kit.run_dir());
+            true
+        }
+        Action::Quit => true,
     }
 }
 
-fn read(kit: &Kit, desk: &mut dyn Desk, source: Source, started: std::time::Instant) {
+fn set_auto(kit: &Kit, desk: &mut dyn Desk, on: bool) -> bool {
+    if let Err(e) = kit.set_auto(on) {
+        desk.note("Auto-speak not changed", &e);
+        return false;
+    }
+    if !on && speaking(kit) {
+        control(kit, desk, "stop");
+    }
+    desk.note(
+        if on {
+            "Auto-speak on"
+        } else {
+            "Auto-speak off"
+        },
+        "",
+    );
+    true
+}
+
+fn set_auto_length(kit: &Kit, desk: &mut dyn Desk, full: bool) -> bool {
+    if let Err(e) = kit.set("auto_length", if full { "full" } else { "paragraph" }) {
+        desk.note("Auto-speak length not changed", &e);
+        return false;
+    }
+    desk.note(
+        if full {
+            "Auto-speak reads whole replies"
+        } else {
+            "Auto-speak reads the first paragraph"
+        },
+        "",
+    );
+    true
+}
+
+fn read(kit: &Kit, desk: &mut dyn Desk, source: Source, started: std::time::Instant) -> bool {
     let config = kit.config();
     let (text, how) = match source {
         Source::Selection => match desk.selection(config.copy_key()) {
             Ok(got) => got,
             Err(e) => {
                 desk.note("Could not read the selection", &e);
-                return;
+                return false;
             }
         },
         Source::Clipboard => match desk.clipboard() {
             Ok(text) => (text, "clipboard".into()),
             Err(e) => {
                 desk.note("Could not read the clipboard", &e);
-                return;
+                return false;
             }
         },
         Source::Claude => (
@@ -255,12 +270,19 @@ fn read(kit: &Kit, desk: &mut dyn Desk, source: Source, started: std::time::Inst
             other => format!("The {} is empty.", other.name()),
         };
         desk.note("Nothing to read", &why);
-        return;
+        return false;
     }
-    say(kit, desk, source.name(), &text, started);
+    say(kit, desk, source.name(), &text, started)
 }
 
-fn say(kit: &Kit, desk: &mut dyn Desk, source: &str, text: &str, started: std::time::Instant) {
+/// Reads `text` now, cutting off what is playing.
+pub fn say(
+    kit: &Kit,
+    desk: &mut dyn Desk,
+    source: &str,
+    text: &str,
+    started: std::time::Instant,
+) -> bool {
     let config = kit.config();
     let mut header = format!(
         "say source={} model={}",
@@ -270,17 +292,34 @@ fn say(kit: &Kit, desk: &mut dyn Desk, source: &str, text: &str, started: std::t
     if let Some(voice) = config.voice() {
         header.push_str(&format!(" voice={}", serve::encode(&voice)));
     }
-    if let Some(reply) = request(kit, desk, &header, text) {
-        crate::log(&format!(
-            "pocket-speak: {source}: {reply} {} ms after the key",
-            started.elapsed().as_millis()
-        ));
+    let reply = if desk.starts_reader() {
+        crate::reader::send_starting(kit, &header, text).map_err(ClientError::Other)
+    } else {
+        serve::request(&kit.socket(), &header, text, READER_WAIT)
+    };
+    match answered(desk, reply) {
+        Some(reply) => {
+            crate::log(&format!(
+                "pocket-speak: {source}: {reply} {} ms after the key",
+                started.elapsed().as_millis()
+            ));
+            true
+        }
+        None => false,
     }
 }
 
-/// One request to the reader; failures become notes.
-fn request(kit: &Kit, desk: &mut dyn Desk, header: &str, body: &str) -> Option<String> {
-    match serve::request(&kit.socket(), header, body, READER_WAIT) {
+/// `stop` or `skip`. With no reader running there is nothing to stop.
+fn control(kit: &Kit, desk: &mut dyn Desk, verb: &str) -> bool {
+    match serve::request(&kit.socket(), verb, "", Duration::ZERO) {
+        Err(ClientError::NoServer) => true,
+        reply => answered(desk, reply).is_some(),
+    }
+}
+
+/// A reply, or a note saying why there is none.
+fn answered(desk: &mut dyn Desk, reply: Result<String, ClientError>) -> Option<String> {
+    match reply {
         Ok(reply) if reply.starts_with("ok") => Some(reply),
         Ok(reply) => {
             desk.note(

@@ -220,7 +220,7 @@ pub fn run(args: TrayArgs) -> Result<(), String> {
     }
     crate::log(&format!(
         "pocket-speak: tray {} starting for {} (pid {})",
-        env!("CARGO_PKG_VERSION"),
+        crate::version(),
         kit.root.display(),
         std::process::id()
     ));
@@ -236,13 +236,13 @@ pub fn run(args: TrayArgs) -> Result<(), String> {
         ));
     }
 
-    let root = kit.root.clone();
+    let reader_kit = kit.clone();
     let reader_ui = to_ui.clone();
-    let reader = std::thread::spawn(move || reader_loop(Kit { root }, reader_ui));
+    let reader = std::thread::spawn(move || reader_loop(reader_kit, reader_ui));
 
-    let root = kit.root.clone();
+    let worker_kit = kit.clone();
     let worker_ui = to_ui.clone();
-    let worker = std::thread::spawn(move || worker_loop(Kit { root }, worker_inbox, worker_ui));
+    let worker = std::thread::spawn(move || worker_loop(worker_kit, worker_inbox, worker_ui));
 
     let _ = WORKER.set(Mutex::new(to_worker.clone()));
     drop(to_ui);
@@ -453,9 +453,7 @@ fn ui_loop(kit: &Kit, no_keys: bool, inbox: Receiver<ToUi>) -> Result<(), String
     let taskbar_created = unsafe { RegisterWindowMessageW(taskbar.as_ptr()) };
 
     let ui = Ui {
-        kit: Kit {
-            root: kit.root.clone(),
-        },
+        kit: kit.clone(),
         hwnd,
         icons: [
             icon(0x80, 0x80, 0x80),
@@ -729,7 +727,7 @@ impl Ui {
                 Action::AutoLengthToggle,
             );
             let voices = CreatePopupMenu();
-            let current = config.voice().unwrap_or_else(|| "alba".into());
+            let current = crate::cli::current_voice(&self.kit);
             let model_dir = self.kit.model_dir(&config.model());
             let mut any = false;
             for (index, (id, name)) in self.kit.voices().into_iter().enumerate() {
@@ -750,6 +748,9 @@ impl Ui {
                 voice_label.as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            // Which build is running, for a deploy to check: not a command.
+            let version = wide(&format!("pocket-speak {}", crate::version()));
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, version.as_ptr());
             item(self, menu, 0, "Open the log folder", Action::OpenLogs);
             item(self, menu, 0, "Quit", Action::Quit);
 

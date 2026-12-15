@@ -60,6 +60,8 @@ exiting (it answers `err exiting`), so a script can start one and retry with
   reset with an error.
 - **Memory.** `--idle-exit SECS` ends the server after that long with nothing
   to read; hypha-speak passes 900 by default (`idle_exit=` in its config).
+  *This said so until 2026-12-12 (branch `feat/linux`): a reader started by
+  the desk commands now stays loaded unless the config sets `idle_exit`.*
 - **A voice or model per request.** `say --voice` and `say --model` apply to
   that read; the server caches loaded voices and reloads the engine when the
   model changes. A changed `--threads` needs a new server: `pocket-speak quit`
@@ -212,6 +214,9 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
   `%POCKET_SPEAK_ERROR%`, never on the command line, and no console window.
 - **`--log PATH`** (every platform) sends diagnostics to PATH, capped at
   64 KiB over the server's life: Windows has no `head -c` to put in the way.
+  *This said "over the server's life" until 2026-12-12 (branch
+  `feat/linux`): a reader that stays loaded for weeks would fall silent, so
+  the log now rotates to `PATH.old` past 64 KiB (at most 128 KiB).*
 - **The lock file is opened without truncation**: on Windows, truncating a
   file another process has locked fails, which would turn the race loser's
   quiet exit into an error.
@@ -333,8 +338,10 @@ the text handed to the Desk to type or paste.
 **Files the tray and hook write**, each bounded: `run\tray.log` (rotated to
 `tray.log.old` past 64 KiB, so at most 128 KiB, lines time-stamped UTC),
 `run\hook.log` (the same), `run\state.json` (one object), `run\claude-last.md`
-(one reply, at most what the hook read: 16 MiB of stdin), `config` and
-`state\autospeak` (rewritten whole). `serve --log` keeps its 64 KiB cap.
+(one reply, at most what the hook read: 16 MiB of stdin, or the last 32 MiB
+of a transcript), `config` and
+`state\autospeak` (rewritten whole). `serve --log` keeps its 64 KiB cap
+(*rotating since 2026-12-12, as these: see "One program on Linux"*).
 
 ### What was run, 2026-12-12 (effatha, Windows 11)
 
@@ -414,3 +421,130 @@ was refused by the session's permission check, and is left to the lead).
 The same gap exists on Linux: Claude Code's fullscreen selection is not the
 primary selection, so F10 there reads whatever was last selected elsewhere;
 Shift+F10 reads its copy.
+
+## One program on Linux (branch `feat/linux`, 2026-12-12)
+
+hypha-speak and hypha-claude-save (omamod's bash) did on Linux what the
+tray and `hook claude` do on Windows, with a reader that exited after 15
+idle minutes. They are now shims for the binary, and the commands are the
+same on both systems:
+
+| command | what it does |
+|---|---|
+| `read SOURCE` / `toggle SOURCE` | read `selection`, `clipboard`, `claude` (the last reply) or `-` (stdin); `toggle` stops a read in progress instead |
+| `stop`, `skip`, `status`, `quit` | as before; `status` with no reader prints the state file's JSON with `"server":false` (exit 3) |
+| `auto [on\|off\|toggle]`, `auto-length [paragraph\|full\|toggle]` | set, or with no argument print |
+| `voice [list\|ID]` | print, list (✓ current, ↓ installed), or switch (installing the voice first) and play a sample |
+| `hook claude` | the Stop hook, on Linux as on Windows, plus the phone below |
+| `version`, `doctor` | the build (`0.1.0 (COMMIT)`, also in `status` and the tray's menu); what a read depends on, one line each |
+| `phone [--dry-run] [FILE]` | (Linux) the OSC 7502 the hook sends, by hand |
+
+Each is an `actions::Action` against a `Desk`, as the tray's keys are; a
+command line client's Desk starts the reader when none answers, the tray's
+waits for its own.
+
+- **The kit's files follow XDG on Linux**: the config in
+  `$XDG_CONFIG_HOME/pocket-speak/config` (same keys as hypha-speak's, plus
+  `phone` and `idle_exit`), auto-speak in `$XDG_STATE_HOME/pocket-speak/autospeak`,
+  the socket, state, last reply and logs in `$XDG_RUNTIME_DIR/pocket-speak/`
+  (`$XDG_STATE_HOME/pocket-speak/run/` with no runtime directory, never
+  `/tmp`). `--home DIR` or `$POCKET_SPEAK_HOME` makes it one directory, as on
+  Windows. The voice catalogue is built in (windows/voices.tsv), a
+  `voices.tsv` beside the config overriding it. The run directory is made
+  owner-only, and the files the kit writes whole (the reply, the config,
+  auto-speak) owner-only too. hypha-tts's old files were moved on the
+  desk by hand (see the omamod commit); `doctor` warns while
+  `~/.config/hypha-tts/config` is still a file.
+- **The reader stays loaded.** A client that finds none starts `serve` in a
+  session of its own (setsid: no terminal, and a hook killed on its timeout
+  does not take it along), in `/`, with null stdio, its log in
+  `run/server.log` (rotated, at most 128 KiB) and its failures sent back
+  through `pocket-speak _note` as a notification. No idle exit unless
+  `idle_exit=SECS`: the next key then plays in milliseconds, and the Linux
+  reader behaves as the Windows tray does. The cost is the memory below,
+  held all day. A systemd user unit was the alternative: it would also give
+  restarts and journald, but needs installing, and a key would still have
+  to start it on demand or the reader would load at login whether used or
+  not. Not done; worth it if the reader is ever wanted at login.
+- **A reader killed mid-read** (`kill -9`, or the process scope it was
+  started in stopped: it lives in the cgroup of whatever first started it,
+  the terminal of a Claude session, say) leaves `state.json` at `speaking`.
+  `status` with no reader answering settles it to idle with
+  `"error":"the reader exited mid-read"`, and the bar runs `status` every 5 s
+  while it shows a read.
+- **The selection** is Wayland's primary selection (`wl-paste --primary`),
+  the clipboard the regular one, both `--type text`, each with a 2 s limit
+  and a 4 MiB cap. Notes: a confirmation (auto-speak on) on `omarchy-osd`,
+  the rest through `notify-send`, and always on stderr; `notes=off` keeps
+  only stderr. A command's own log (each key's source, length and timing)
+  is `run/cli.log`, rotated as above.
+- **The phone** (`phone=on`): the hook writes the reply as OSC 7502 to the
+  Claude session's terminal, which the phone's SSH terminal reads aloud. A
+  port of warp-dev's `speak-to-phone.sh`: `/dev/tty`, else the first
+  terminal on fd 0-2 up the ancestors (past a Claude Code `bg-pty-host`),
+  tmux passthrough for a tmux pane, 32 KiB at most, cut at a character.
+  Terminals are opened with `O_NOCTTY`. `POCKET_SPEAK_PHONE_DRY_RUN=1` makes
+  the hook log where it would write instead.
+- **Version.** `build.rs` embeds `git rev-parse --short HEAD`, `-dirty` when
+  tracked files had changes when it last ran (it reruns when HEAD moves or
+  this crate's `src` changes, not when the engine does), or
+  `$POCKET_SPEAK_COMMIT` when set; `unknown` without git.
+
+- **Review fixes, 2026-12-12.** A `serve` that finds the lock held waits
+  up to 3 s for it, and a client whose reader ended with the lock free starts
+  one more: a read right after `quit` failed 2 of 3 times before (RAN by the
+  reviewer). A lock that cannot be taken at all is an error, not "held". With
+  no `XDG_RUNTIME_DIR` the run files go to `/run/user/UID` when it is ours and
+  owner-only, so a Claude Code started over SSH finds the desk's reader
+  instead of starting a second. The state file, lock and logs are made
+  owner-only; a whole-file write makes its temporary file new, never through
+  a link left at its name. A request is cut to the server's 4 MiB (a bigger
+  one could wedge a Windows client and the tray's worker). The phone's write
+  and its tmux question each get 1 s at most. A started reader is not given
+  the starter's voice (clients name theirs), and a `--home` kit is passed on
+  to its notes. Every reader logs each read's first audio.
+
+### What was run on Linux, 2026-12-12 (hypha: Omarchy, Hyprland, PipeWire)
+
+- 61 tests (56 before the phone), `clippy -D warnings`, fmt, at each
+  commit of the branch; each new test made to fail once by breaking the rule it pins.
+- A scratch kit (`--home`, `output=null`, `notes=off`): `doctor` all ok;
+  `status` with no reader printed the idle JSON (exit 3). The hook with
+  auto-speak off saved the reply (0600) and started nothing; with it on, it
+  started a reader in a session of its own (SID = PID, parent 1) that
+  answered `ok playing`; the same reply again, `ok duplicate`. With the reader
+  up: the hook 4 ms, `read -` 4 ms, `toggle` and `stop` 1-2 ms, stop to idle
+  4 ms. `kill -9` mid-read: `status` settled it idle with the error (exit 3);
+  the next read started a reader in 304 ms. `quit` and a read at once: 5 of 5
+  read (2 of 3 failed before the lock fix, the reviewer's run). `quit`
+  removes the socket.
+- Memory, RSS of the reader (english_2026-10, 4 threads): 226 MB fresh,
+  270-299 MB after reads, 399 MB peak (VmHWM).
+- `doctor` counts the lines in `~/.config/hypr/*.lua|*.conf` that run
+  pocket-speak: `hyprctl binds` shows a Lua config's commands only as
+  numbered handles. A config with pocket-speak only in a comment warns.
+- On Windows (effatha), this commit: build, 50 tests, clippy. Earlier, at the
+  same commands' first version: a scratch kit's hook started a scratch tray
+  in 419 ms; `read -`, `toggle`, `auto-length`; `tray --stop`.
+- The phone (commit "the Stop hook reads replies to the phone"): tests for
+  the base64, the cut at a character, tmux's wrapping and a pty nobody
+  drains (the write gives up at 1 s); the hook's dry run from a Claude Code
+  session found `/dev/pts/3`, the terminal `speak-to-phone.sh` found, and
+  the same through `setsid`. Not run: the phone hearing a reply, a tmux pane.
+- The desk switched, 2026-12-12: this binary in `~/.local/bin`, omamod's
+  shims and bar (branch `feat/pocket-speak-binary`), the five F10 binds
+  calling pocket-speak (`hyprctl reload`, `configerrors` empty), config and
+  auto-speak copied to the new places with the old left for a rollback. The
+  old reader was asked to `quit` when idle, after the hook shim was swapped.
+
+### Not established on Linux
+
+- A second local user, or a desk with no `/run/user/UID`.
+- The Unix listener has no overall deadline per request: a client of the
+  same user that connects and never finishes holds one handler (found in
+  review, not fixed).
+- `status` resets the idle clock of a reader with `idle_exit` set (review
+  smell, not fixed); tests make their scratch directories under the system
+  temp directory with predictable names.
+- Keys pressed on the desk and the bar's buttons clicked: the switch was
+  checked by running the commands the keys and the bar run, not by pressing.
