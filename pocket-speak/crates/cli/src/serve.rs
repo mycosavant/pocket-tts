@@ -849,7 +849,8 @@ pub fn request(
 }
 
 /// Sends one request and returns the reply line. The header carries the
-/// body's length, since the pipe cannot be half-closed.
+/// body's length, since the pipe cannot be half-closed. As on Unix, a reply
+/// not in within 10 s is an error.
 #[cfg(windows)]
 pub fn request(
     socket: &Path,
@@ -859,15 +860,13 @@ pub fn request(
 ) -> Result<String, ClientError> {
     let body = fit_body(header, body);
     let name = crate::pipe::pipe_name(socket);
-    let mut pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
+    let pipe = crate::pipe::connect(socket, wait).map_err(|e| match e {
         crate::pipe::ConnectError::NoServer => ClientError::NoServer,
         crate::pipe::ConnectError::Other(e) => ClientError::Other(format!("{name}: {e}")),
     })?;
-    let io = |e: std::io::Error| ClientError::Other(format!("{name}: {e}"));
     let message = format!("{header} length={}\n{body}", body.len());
-    pipe.write_all(message.as_bytes()).map_err(io)?;
-    let mut reply = String::new();
-    BufReader::new(pipe).read_line(&mut reply).map_err(io)?;
+    let reply = crate::pipe::exchange(pipe, message.into_bytes(), Duration::from_secs(10))
+        .map_err(|e| ClientError::Other(format!("{name}: {e}")))?;
     Ok(reply.trim_end().to_string())
 }
 

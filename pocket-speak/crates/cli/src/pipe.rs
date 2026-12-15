@@ -43,6 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, READ_CONTROL,
     SECURITY_IDENTIFICATION,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -295,5 +296,39 @@ pub fn connect(socket: &Path, wait: Duration) -> Result<File, ConnectError> {
             Err(e) => return Err(ConnectError::Other(e)),
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Writes `message` to `pipe` and reads one line back, giving up after
+/// `timeout` (a pipe has no read timeout of its own, as a socket has): the
+/// exchange runs on a thread, whose blocked call is cancelled at the limit.
+pub fn exchange(pipe: File, message: Vec<u8>, timeout: Duration) -> io::Result<String> {
+    use std::io::{BufRead, Write};
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let reply = pipe.write_all(&message).and_then(|()| {
+            let mut reply = String::new();
+            io::BufReader::new(pipe).read_line(&mut reply)?;
+            Ok(reply)
+        });
+        let _ = done.send(reply);
+    });
+    match result.recv_timeout(timeout) {
+        Ok(reply) => reply,
+        Err(_) => {
+            // The cancel may land between two calls: repeat it until the
+            // thread is out, for a second at most.
+            let started = Instant::now();
+            while !worker.is_finished() && started.elapsed() < Duration::from_secs(1) {
+                // SAFETY: the handle of a thread that has not been joined.
+                unsafe { CancelSynchronousIo(worker.as_raw_handle()) };
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no reply within {} s", timeout.as_secs()),
+            ))
+        }
     }
 }
