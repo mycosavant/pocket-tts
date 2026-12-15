@@ -752,6 +752,11 @@ pub fn set_log(sink: Box<dyn caplog::Sink>) {
     let _ = LOG_FILE.set(std::sync::Mutex::new(sink));
 }
 
+/// Whether [`log`] goes to a file set with [`set_log`], not stderr.
+pub fn logging_to_file() -> bool {
+    LOG_FILE.get().is_some()
+}
+
 /// Prints a line on stderr, or to `serve --log`'s capped file, and never
 /// panics: the server outlives whatever started it, and a closed stderr must
 /// not take a read down with it.

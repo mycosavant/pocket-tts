@@ -47,8 +47,10 @@ pub fn run(kit: &Kit) -> bool {
         ));
     }
     r.ok(&format!("run files in {}", kit.run_dir().display()));
+    // Unset, the run files go to logind's /run/user/UID when it is ours:
+    // the desk's reader is still found. Only without that is it in doubt.
     #[cfg(unix)]
-    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() && crate::kit::runtime_dir().is_none() {
         r.warn("XDG_RUNTIME_DIR is unset: a reader started here may not be the desk's");
     }
     r.ok(&format!(

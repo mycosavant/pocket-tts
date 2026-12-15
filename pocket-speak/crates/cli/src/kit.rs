@@ -188,7 +188,7 @@ fn xdg(name: &str) -> Option<PathBuf> {
 /// may have no `XDG_RUNTIME_DIR`, and must still find the desk's reader,
 /// not start a second one beside another socket.
 #[cfg(unix)]
-fn runtime_dir() -> Option<PathBuf> {
+pub(crate) fn runtime_dir() -> Option<PathBuf> {
     xdg("XDG_RUNTIME_DIR").or_else(|| {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: getuid cannot fail.
@@ -200,7 +200,7 @@ fn runtime_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn runtime_dir() -> Option<PathBuf> {
+pub(crate) fn runtime_dir() -> Option<PathBuf> {
     None
 }
 
