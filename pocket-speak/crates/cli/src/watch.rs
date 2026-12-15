@@ -24,8 +24,12 @@
 //! (wl-paste's `CLIPBOARD_STATE`, set only for a copy that offers
 //! `x-kde-passwordManagerHint`), removes the mark: it never makes the
 //! clipboard count. A manager that sends no hint is not caught: a password
-//! copied in the 15 s before F10 in a terminal is read like any other copy. While the
-//! watchers run, `watching` in the same directory holds the reader's pid.
+//! copied in the 15 s before F10 in a terminal is read like any other copy. While
+//! both watchers run, `watching` in the same directory holds the reader's
+//! pid: written once each `wl-paste` has reported what its selection holds
+//! (one that cannot reach the compositor, started with no `WAYLAND_DISPLAY`,
+//! never does), removed when either ends, and counted only while that pid
+//! lives (a reader killed outright leaves it behind).
 //! Children die with the reader (killed when the watchers
 //! drop, and sent SIGTERM by the kernel if the reader dies first); one that
 //! ends is restarted after a pause that doubles to [`MAX_PAUSE`], and only
@@ -181,9 +185,56 @@ pub struct Watchers {
 /// Present, holding the reader's pid, while a reader watches the selections.
 pub const WATCHING: &str = "watching";
 
-/// Whether a reader is watching the selections into `dir`.
+/// Whether a reader is watching the selections into `dir`: `watching`
+/// names a process that is alive.
 pub fn watching(dir: &Path) -> bool {
-    dir.join(WATCHING).exists()
+    std::fs::read_to_string(dir.join(WATCHING))
+        .ok()
+        .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
+        .is_some_and(|pid| {
+            // SAFETY: signal 0 only asks whether the process exists.
+            pid > 0
+                && (unsafe { libc::kill(pid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        })
+}
+
+/// Which watchers have reported in, and so whether `watching` is written.
+struct Live {
+    count: Mutex<usize>,
+    dir: PathBuf,
+}
+
+impl Live {
+    /// A watcher reported what its selection holds: it reaches the compositor.
+    fn up(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        if *count == Which::BOTH.len() {
+            let path = self.dir.join(WATCHING);
+            if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {
+                log_fmt!("pocket-speak: {}: {e}", path.display());
+            }
+        }
+    }
+    /// A watcher that had reported in ended.
+    fn down(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == Which::BOTH.len() {
+            remove_own_watching(&self.dir);
+        }
+        *count = count.saturating_sub(1);
+    }
+}
+
+/// Removes `watching` if it is this process's: a reader that has just
+/// taken over may have written its own.
+fn remove_own_watching(dir: &Path) {
+    let path = dir.join(WATCHING);
+    if std::fs::read_to_string(&path).is_ok_and(|pid| pid.trim() == std::process::id().to_string())
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Starts watching both selections with `wl-paste`, marking into `dir`.
@@ -192,10 +243,11 @@ pub fn start(dir: &Path) -> Watchers {
 }
 
 pub fn start_with(dir: &Path, program: &str) -> Watchers {
-    if let Err(e) = std::fs::write(dir.join(WATCHING), std::process::id().to_string()) {
-        log_fmt!("pocket-speak: {}: {e}", dir.join(WATCHING).display());
-    }
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let live = Arc::new(Live {
+        count: Mutex::new(0),
+        dir: dir.to_path_buf(),
+    });
     let mut children = Vec::new();
     let mut threads = Vec::new();
     for which in Which::BOTH {
@@ -203,10 +255,15 @@ pub fn start_with(dir: &Path, program: &str) -> Watchers {
         let _ = std::fs::remove_file(mark_path(dir, which));
         let child = Arc::new(Mutex::new(None));
         children.push(child.clone());
-        let (stop, dir, program) = (stop.clone(), dir.to_path_buf(), program.to_string());
+        let (stop, live, dir, program) = (
+            stop.clone(),
+            live.clone(),
+            dir.to_path_buf(),
+            program.to_string(),
+        );
         let spawned = std::thread::Builder::new()
             .name(format!("watch {}", which.name()))
-            .spawn(move || watch(which, &dir, &program, &child, &stop));
+            .spawn(move || watch(which, &dir, &program, &child, &stop, &live));
         match spawned {
             Ok(thread) => threads.push(thread),
             Err(e) => log_fmt!("pocket-speak: not watching the {}: {e}", which.name()),
@@ -233,7 +290,7 @@ impl Drop for Watchers {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        let _ = std::fs::remove_file(self.dir.join(WATCHING));
+        remove_own_watching(&self.dir);
     }
 }
 
@@ -250,6 +307,7 @@ fn watch(
     program: &str,
     slot: &Mutex<Option<Child>>,
     stop: &(Mutex<bool>, Condvar),
+    live: &Live,
 ) {
     let mut pause = MIN_PAUSE;
     let mut failures = 0u32;
@@ -271,11 +329,15 @@ fn watch(
         let outcome = match ended {
             Ok(Some(out)) => {
                 let mut lines = BufReader::new(out).lines();
-                // What was there when the watch began: not a change.
-                let _ = lines.next();
-                for line in lines {
-                    let Ok(state) = line else { break };
-                    mark(dir, which, state.trim() == "data");
+                // What was there when the watch began: not a change, but
+                // word that this watcher reaches the compositor.
+                if let Some(Ok(_)) = lines.next() {
+                    live.up();
+                    for line in lines {
+                        let Ok(state) = line else { break };
+                        mark(dir, which, state.trim() == "data");
+                    }
+                    live.down();
                 }
                 let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                 match child.map(|mut c| c.wait()) {

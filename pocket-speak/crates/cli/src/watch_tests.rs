@@ -201,6 +201,8 @@ fn a_failing_watcher_waits_before_trying_again_and_stops_mid_wait() {
     // The first pause is 2 s: nothing more for a second.
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(runs(), 2, "a failing watcher was restarted without a pause");
+    // Neither reached the compositor: not watching.
+    assert!(!super::watching(&dir), "`watching` with no watcher running");
     drop_within(watchers, Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -245,5 +247,23 @@ fn the_focused_class_comes_from_hyprctl_or_not_at_all() {
     assert!(focused_class(&hung, wait).is_err());
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(focused_class(&dir.join("absent").to_string_lossy(), wait).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watching_names_a_live_reader_and_a_drop_removes_only_its_own() {
+    let dir = scratch("own");
+    let path = dir.join(super::WATCHING);
+    // A reader killed outright left its pid: no such process now.
+    std::fs::write(&path, "999999999").unwrap();
+    assert!(!super::watching(&dir));
+    std::fs::write(&path, "garbage").unwrap();
+    assert!(!super::watching(&dir));
+    // The reader that took over (pid 1 stands in, alive) wrote its own.
+    std::fs::write(&path, "1").unwrap();
+    assert!(super::watching(&dir));
+    let failing = script(&dir, "fails", "exit 1");
+    drop_within(start_with(&dir, &failing), Duration::from_secs(3));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
     let _ = std::fs::remove_dir_all(&dir);
 }

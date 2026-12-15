@@ -60,7 +60,7 @@ pub fn send_starting(kit: &Kit, header: &str, body: &str) -> Result<String, Stri
             };
         }
         // Ours ended. It may have lost the lock to a reader that was exiting
-        // and has gone since (it waits 3 s for that, but a slow exit can
+        // and has gone since (it waits up to 30 s for that, but an exit can
         // outlast it): start one more. Ended again with the lock free, it
         // could not start at all (no model, say): say so now.
         if let Some(child) = started.as_mut()
@@ -126,6 +126,21 @@ pub fn start(kit: &Kit) -> Result<Option<std::process::Child>, String> {
         if kit.config().null_output() {
             command.env("POCKET_SPEAK_OUTPUT", "null");
         }
+        // A client started from a shell with no Wayland session in its
+        // environment (an agent's, with only `DISPLAY`) would start a reader
+        // whose `wl-paste` watchers never reach the compositor: name the
+        // compositor's socket when there is only one to name.
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && let Some(runtime) = crate::kit::runtime_dir()
+            && let Some(display) = wayland_display(&runtime)
+        {
+            crate::log(&format!(
+                "pocket-speak: no WAYLAND_DISPLAY; the reader gets {}",
+                display.to_string_lossy()
+            ));
+            command.env("WAYLAND_DISPLAY", display);
+            command.env("XDG_RUNTIME_DIR", runtime);
+        }
     }
     command
         .current_dir(if cfg!(windows) {
@@ -147,6 +162,24 @@ pub fn start(kit: &Kit) -> Result<Option<std::process::Child>, String> {
     }
     // Ours until we exit, then init's: a client that ends leaves no zombie.
     Ok(Some(child))
+}
+
+/// The one Wayland socket in `runtime` (`wayland-N`, not its `.lock`), or
+/// None when there is none or more than one: a guess between compositors
+/// could watch the wrong session's selections.
+#[cfg(not(windows))]
+pub(crate) fn wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut found = std::fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("wayland-")
+                && entry.file_type().is_ok_and(|t| t.is_socket())
+        })
+        .map(|entry| entry.file_name());
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// `serve`'s arguments for the kit's reader: its socket, state and log,
