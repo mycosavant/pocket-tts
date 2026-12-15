@@ -1,0 +1,14 @@
+# Proposed, not installed. Notifies when a machine's pocket-speak differs from
+# the deploy ref; never deploys. To install:
+#   cp drift.service ~/.config/systemd/user/pocket-speak-drift.service
+#   cp drift.timer ~/.config/systemd/user/pocket-speak-drift.timer
+#   (edit ExecStart to this checkout's deploy.sh)
+#   systemctl --user enable --now pocket-speak-drift.timer
+[Unit]
+Description=pocket-speak: note when a desk machine has drifted from the deploy ref
+
+[Service]
+Type=oneshot
+# A user unit has no ssh agent of its own: point it at yours, e.g.
+# Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket
+ExecStart=%h/git/pocket-tts/pocket-speak/deploy/deploy.sh status --notify
