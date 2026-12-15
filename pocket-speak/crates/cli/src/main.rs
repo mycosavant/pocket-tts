@@ -1,7 +1,14 @@
 //! `pocket-speak`: read text on stdin aloud in a Pocket TTS voice.
 
+/// `eprintln!` through [`log`], which never panics.
+macro_rules! log_fmt {
+    ($($arg:tt)*) => { $crate::log(&format!($($arg)*)) };
+}
+
 mod install;
 mod playback;
+#[cfg(unix)]
+mod serve;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -18,6 +25,12 @@ const USAGE: &str = "\
 usage: pocket-speak [options] < text
        pocket-speak install [--model NAME] [--model-dir DIR] [--voice NAME ...]
        pocket-speak models
+       pocket-speak serve [--socket PATH] [--state PATH] [--idle-exit SECS]
+                          [--max-queue N] [--on-error COMMAND] [--model NAME]
+                          [--model-dir DIR] [--voice NAME] [--threads N] [--float]
+       pocket-speak say [--socket PATH] [--queue] [--source NAME] [--voice NAME]
+                        [--model NAME] [--plain] [--id ID] [--wait MS] < text
+       pocket-speak stop|skip|status|quit [--socket PATH]
 
 Reads text on stdin and plays it. With --out, writes a WAV instead.
 `install` fetches a model and its voices (all of them unless --voice is
@@ -38,6 +51,16 @@ given); `models` lists the models on offer and their languages.
   --threads N         threads for the model (default: 2)
   --float             float weights, not int8
   --stats             JSON on stderr: a line naming the model, then one per chunk
+  --dry-run           print the chunks that would be read, one per line, and
+                      exit without loading the model
+
+`serve` keeps the model loaded and reads what `say` sends it, over a Unix
+socket ($XDG_RUNTIME_DIR/pocket-speak/socket unless --socket). `say` cuts off
+what is playing unless --queue, which waits its turn (at most --max-queue,
+default 3, wait). `stop` ends the read and empties the queue; `skip` ends the
+read. `status` prints the server's state as JSON. These exit 3 when no server
+is running or it is exiting; `say --wait MS` waits that long for one to
+come up. `say --id` names the text for the duplicate check.
 ";
 
 struct Options {
@@ -56,6 +79,7 @@ struct Options {
     threads: usize,
     quantize: bool,
     stats: bool,
+    dry_run: bool,
 }
 
 fn default_model_dir(model: &str) -> PathBuf {
@@ -74,6 +98,17 @@ fn default_model_dir(model: &str) -> PathBuf {
         .join(model)
 }
 
+/// A voice name is a file in the model's `embeddings`; a path is itself.
+pub fn voice_path(model_dir: &std::path::Path, voice: &str) -> PathBuf {
+    if voice.contains(['/', '\\']) || voice.ends_with(".safetensors") {
+        PathBuf::from(voice)
+    } else {
+        model_dir
+            .join("embeddings")
+            .join(format!("{voice}.safetensors"))
+    }
+}
+
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
         out: None,
@@ -88,6 +123,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         threads: 2,
         quantize: true,
         stats: false,
+        dry_run: false,
     };
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -126,6 +162,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--float" => options.quantize = false,
             "--stats" => options.stats = true,
+            "--dry-run" => options.dry_run = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -173,6 +210,12 @@ fn main() -> ExitCode {
     } else if args.first().map(String::as_str) == Some("models") {
         println!("{}", install::list());
         Ok(())
+    } else if let Some(verb @ ("serve" | "say" | "stop" | "skip" | "status" | "quit")) =
+        args.first().map(String::as_str)
+    {
+        let verb = verb.to_string();
+        args.remove(0);
+        return server_command(&verb, args);
     } else {
         match parse(args.into_iter()) {
             Ok(options) => run(options),
@@ -182,7 +225,157 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("pocket-speak: {message}");
+            log_fmt!("pocket-speak: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn server_command(_verb: &str, _args: Vec<String>) -> ExitCode {
+    log_fmt!("pocket-speak: the server needs Unix sockets");
+    ExitCode::FAILURE
+}
+
+#[cfg(unix)]
+fn server_command(verb: &str, args: Vec<String>) -> ExitCode {
+    if verb != "serve" {
+        return client(verb, args);
+    }
+    match serve_args(args).map(serve::serve) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(message)) => {
+            log_fmt!("pocket-speak: {message}");
+            ExitCode::FAILURE
+        }
+        Err(message) => usage_error(&message),
+    }
+}
+
+#[cfg(unix)]
+fn serve_args(args: Vec<String>) -> Result<serve::ServeOptions, String> {
+    let mut options = serve::ServeOptions {
+        socket: serve::default_socket().unwrap_or_default(),
+        state: None,
+        idle_exit: None,
+        model: DEFAULT_MODEL.to_string(),
+        model_dir: None,
+        voice: None,
+        threads: 2,
+        quantize: true,
+        max_queue: 3,
+        on_error: None,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--socket" => options.socket = PathBuf::from(value("--socket")?),
+            "--state" => options.state = Some(PathBuf::from(value("--state")?)),
+            "--idle-exit" => {
+                let seconds: u64 = value("--idle-exit")?
+                    .parse()
+                    .map_err(|e| format!("--idle-exit: {e}"))?;
+                options.idle_exit = (seconds > 0).then(|| std::time::Duration::from_secs(seconds));
+            }
+            "--max-queue" => {
+                options.max_queue = value("--max-queue")?
+                    .parse()
+                    .map_err(|e| format!("--max-queue: {e}"))?
+            }
+            "--on-error" => options.on_error = Some(value("--on-error")?),
+            "--model" => options.model = value("--model")?,
+            "--model-dir" => options.model_dir = Some(PathBuf::from(value("--model-dir")?)),
+            "--voice" => options.voice = Some(value("--voice")?),
+            "--threads" => {
+                options.threads = value("--threads")?
+                    .parse()
+                    .map_err(|e| format!("--threads: {e}"))?
+            }
+            "--float" => options.quantize = false,
+            other => return Err(format!("unknown serve argument {other:?}")),
+        }
+    }
+    if options.socket.as_os_str().is_empty() {
+        return Err("--socket is needed when XDG_RUNTIME_DIR is unset".into());
+    }
+    Ok(options)
+}
+
+/// `say`, `stop`, `skip`, `status`, `quit`: one request to a running server.
+/// Exits 3 when there is none.
+#[cfg(unix)]
+fn client(verb: &str, args: Vec<String>) -> ExitCode {
+    let mut socket = serve::default_socket();
+    let mut header = verb.to_string();
+    let mut wait = std::time::Duration::ZERO;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        let field = match (verb, arg.as_str()) {
+            (_, "--socket") => value("--socket").map(|v| {
+                socket = Some(PathBuf::from(v));
+                None
+            }),
+            ("say", "--queue") => Ok(Some(("mode", "queue".to_string()))),
+            ("say", "--plain") => Ok(Some(("plain", "1".to_string()))),
+            ("say", "--source") => value("--source").map(|v| Some(("source", v))),
+            ("say", "--voice") => value("--voice").map(|v| Some(("voice", v))),
+            ("say", "--model") => value("--model").map(|v| Some(("model", v))),
+            ("say", "--id") => value("--id").map(|v| Some(("id", v))),
+            ("say", "--wait") => value("--wait").and_then(|v| {
+                let ms: u64 = v.parse().map_err(|e| format!("--wait: {e}"))?;
+                wait = std::time::Duration::from_millis(ms);
+                Ok(None)
+            }),
+            _ => Err(format!("unknown {verb} argument {arg:?}")),
+        };
+        match field {
+            Ok(Some((key, value))) => header.push_str(&format!(" {key}={}", serve::encode(&value))),
+            Ok(None) => {}
+            Err(message) => return usage_error(&message),
+        }
+    }
+    let Some(socket) = socket else {
+        return usage_error("--socket is needed when XDG_RUNTIME_DIR is unset");
+    };
+    let mut body = String::new();
+    if verb == "say"
+        && let Err(e) = std::io::stdin().read_to_string(&mut body)
+    {
+        log_fmt!("pocket-speak: reading stdin: {e}");
+        return ExitCode::FAILURE;
+    }
+    match serve::request(&socket, &header, &body, wait) {
+        Ok(reply) => match reply.strip_prefix("ok") {
+            Some(rest) => {
+                let rest = rest.trim_start();
+                if !rest.is_empty() {
+                    println!("{rest}");
+                }
+                ExitCode::SUCCESS
+            }
+            None if reply.starts_with("err exiting") => {
+                log_fmt!(
+                    "pocket-speak: the server on {} is exiting",
+                    socket.display()
+                );
+                ExitCode::from(3)
+            }
+            None => {
+                log_fmt!(
+                    "pocket-speak: {}",
+                    reply.strip_prefix("err ").unwrap_or(&reply)
+                );
+                ExitCode::FAILURE
+            }
+        },
+        Err(serve::ClientError::NoServer) => {
+            log_fmt!("pocket-speak: no server on {}", socket.display());
+            ExitCode::from(3)
+        }
+        Err(serve::ClientError::Other(message)) => {
+            log_fmt!("pocket-speak: {message}");
             ExitCode::FAILURE
         }
     }
@@ -190,7 +383,7 @@ fn main() -> ExitCode {
 
 fn usage_error(message: &str) -> ExitCode {
     if !message.is_empty() {
-        eprintln!("pocket-speak: {message}");
+        log_fmt!("pocket-speak: {message}");
     }
     eprint!("{USAGE}");
     ExitCode::from(2)
@@ -217,6 +410,12 @@ fn run(options: Options) -> Result<(), String> {
     if chunks.is_empty() {
         return Err("nothing to say".to_string());
     }
+    if options.dry_run {
+        for chunk in &chunks {
+            println!("{}", chunk.speech);
+        }
+        return Ok(());
+    }
 
     let model_dir = options
         .model_dir
@@ -241,22 +440,17 @@ fn run(options: Options) -> Result<(), String> {
         } else {
             "float"
         };
-        eprintln!(
+        log_fmt!(
             "{{\"model\":\"{}\",\"weights\":\"{weights}\",\"threads\":{}}}",
-            options.model, options.threads
+            options.model,
+            options.threads
         );
     }
     let voice = options.voice.as_deref().unwrap_or(&model.default_voice);
-    let voice_path = if voice.contains(['/', '\\']) || voice.ends_with(".safetensors") {
-        PathBuf::from(voice)
-    } else {
-        model_dir
-            .join("embeddings")
-            .join(format!("{voice}.safetensors"))
-    };
-    let voice = engine.load_voice(&voice_path).map_err(|e| e.to_string())?;
+    let voice = engine
+        .load_voice(&voice_path(&model_dir, voice))
+        .map_err(|e| e.to_string())?;
     let sample_rate = engine.sample_rate();
-
     let out_name = options
         .out
         .as_ref()
@@ -283,62 +477,145 @@ fn run(options: Options) -> Result<(), String> {
         None
     };
 
-    let cancel = Cancel::new();
-    let mut continuation = Continuation::new();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let mut failure: Option<String> = None;
-        if options.fresh_chunks {
-            continuation.reset();
-        }
-        let stats = engine
-            .synthesize_continuing(&chunk.speech, &voice, &mut continuation, &cancel, |pcm| {
-                if let Some(writer) = writer.as_mut() {
-                    for sample in pcm {
-                        let quantized = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-                        if let Err(e) = writer.write_sample(quantized) {
-                            failure = Some(format!("{out_name}: {e}"));
-                            return false;
-                        }
-                    }
-                }
-                if let Some(player) = player.as_mut()
-                    && !player.push(pcm)
-                {
-                    failure = Some("audio output stopped".to_string());
-                    return false;
-                }
-                true
-            })
-            .map_err(|e| e.to_string())?;
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        if chunk.pause_after_seconds > 0.0 {
-            if let Some(writer) = writer.as_mut() {
-                let silence = (chunk.pause_after_seconds * sample_rate as f32) as usize;
-                for _ in 0..silence {
-                    writer
-                        .write_sample(0_i16)
-                        .map_err(|e| format!("{out_name}: {e}"))?;
-                }
-            }
-            if let Some(player) = player.as_mut()
-                && !player.push_silence(chunk.pause_after_seconds, sample_rate)
-            {
-                return Err("audio output stopped".to_string());
-            }
-        }
-        if options.stats {
-            eprintln!("{}", stats_line(index, &chunk.speech, &stats, sample_rate));
-        }
-    }
+    read_chunks(
+        &mut engine,
+        &voice,
+        &chunks,
+        options.fresh_chunks,
+        &Cancel::new(),
+        player.as_mut(),
+        writer.as_mut().map(|w| (w, out_name.as_str())),
+        options.stats,
+    )
+    .map_err(|e| e.to_string())?;
     if let Some(writer) = writer {
         writer.finalize().map_err(|e| format!("{out_name}: {e}"))?;
     }
     if let Some(player) = player {
-        player.finish()?;
+        player.finish().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+type Wav = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
+
+/// How a read ended, when it did not fail.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    Done,
+    Cancelled,
+}
+
+/// Why a read failed: the audio device, or anything else.
+#[derive(Debug)]
+pub enum ReadError {
+    Audio(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Audio(message) | ReadError::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ReadError {
+    fn from(message: String) -> Self {
+        ReadError::Other(message)
+    }
+}
+
+/// Prints a line on stderr, and never panics: the server outlives whatever
+/// started it, and a closed stderr must not take a read down with it.
+pub fn log(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Reads `chunks` aloud into `player` and/or a WAV, each chunk continuing the
+/// last unless `fresh_chunks`. The caller finishes the player and the writer.
+#[allow(clippy::too_many_arguments)]
+pub fn read_chunks(
+    engine: &mut Engine,
+    voice: &pocket_tts_engine::Voice,
+    chunks: &[text::Chunk],
+    fresh_chunks: bool,
+    cancel: &Cancel,
+    mut player: Option<&mut playback::Player>,
+    mut writer: Option<(&mut Wav, &str)>,
+    stats: bool,
+) -> Result<Ended, ReadError> {
+    let sample_rate = engine.sample_rate();
+    let mut continuation = Continuation::new();
+    // A paragraph's pause is played after the next chunk's mark, so a device
+    // lost during the pause replays the chunk to come, not the one before.
+    let mut pause = 0.0;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut failure: Option<playback::PlayError> = None;
+        let mut write_failure: Option<String> = None;
+        if fresh_chunks {
+            continuation.reset();
+        }
+        if let Some(player) = player.as_deref_mut() {
+            player.mark();
+            match player.push_silence(std::mem::take(&mut pause)) {
+                Ok(()) => {}
+                Err(playback::PlayError::Cancelled) => return Ok(Ended::Cancelled),
+                Err(e) => return Err(ReadError::Audio(e.to_string())),
+            }
+        }
+        let chunk_stats = engine
+            .synthesize_continuing(&chunk.speech, voice, &mut continuation, cancel, |pcm| {
+                if let Some((writer, out_name)) = writer.as_mut() {
+                    for sample in pcm {
+                        let quantized = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                        if let Err(e) = writer.write_sample(quantized) {
+                            write_failure = Some(format!("{out_name}: {e}"));
+                            return false;
+                        }
+                    }
+                }
+                if let Some(player) = player.as_deref_mut()
+                    && let Err(e) = player.push(pcm)
+                {
+                    failure = Some(e);
+                    return false;
+                }
+                true
+            })
+            .map_err(|e| ReadError::Other(e.to_string()))?;
+        if let Some(e) = write_failure {
+            return Err(ReadError::Other(e));
+        }
+        match failure {
+            Some(playback::PlayError::Cancelled) => return Ok(Ended::Cancelled),
+            Some(e) => return Err(ReadError::Audio(e.to_string())),
+            None => {}
+        }
+        if cancel.is_cancelled() {
+            return Ok(Ended::Cancelled);
+        }
+        if chunk.pause_after_seconds > 0.0 {
+            if let Some((writer, out_name)) = writer.as_mut() {
+                let silence = (chunk.pause_after_seconds * sample_rate as f32) as usize;
+                for _ in 0..silence {
+                    writer
+                        .write_sample(0_i16)
+                        .map_err(|e| ReadError::Other(format!("{out_name}: {e}")))?;
+                }
+            }
+            pause = chunk.pause_after_seconds;
+        }
+        if stats {
+            log_fmt!(
+                "{}",
+                stats_line(index, &chunk.speech, &chunk_stats, sample_rate)
+            );
+        }
+    }
+    Ok(Ended::Done)
 }
 
 fn stats_line(index: usize, speech: &str, stats: &ChunkStats, sample_rate: u32) -> String {

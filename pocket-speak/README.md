@@ -20,6 +20,24 @@ wider than four columns is announced with its column names but not read. The
 announcement is in the model's language ("Tableau, 2 lignes."), and the app
 does the same.
 
+A long-running reader keeps the model loaded and takes text over a Unix socket
+(Linux and macOS): a read starts sooner, a reply can wait its turn instead of
+cutting off the one playing, and `stop` and `skip` work from anywhere.
+[docs/server.md](docs/server.md) has the design.
+
+```
+pocket-speak serve --idle-exit 900 &        # loads the model, then listens
+echo "First reply." | pocket-speak say --queue
+echo "Second reply, after the first." | pocket-speak say --queue
+pocket-speak skip                           # on to the next; stop also empties the queue
+pocket-speak status                         # {"state":"speaking","text":...,"queued":0,...}
+pocket-speak --dry-run < reply.md           # what would be read, chunk by chunk
+```
+
+A device that goes away mid-read (PipeWire restarting, a headset
+reconnecting) is reopened for up to 15 s, and the sentence that was cut off is
+read again from its start.
+
 | option | |
 |---|---|
 | `--out PATH` | write a 16-bit, 24 kHz, mono WAV instead of playing; `--play` does both |
@@ -31,6 +49,7 @@ does the same.
 | `--seed N` | fixed sampling seed, for repeatable audio |
 | `--threads N` | threads for the model; 2 by default |
 | `--float` | float weights instead of int8. The 2m models are always float |
+| `--dry-run` | print the chunks that would be read and exit, without loading the model |
 | `--stats` | on stderr: one JSON line naming the model and its weights, then one line per chunk with token and frame counts, how generation ended, the previous chunk's frames it continued (`forced_frames`), and speed |
 | `--model-dir DIR` | defaults to `$POCKET_TTS_MODEL_DIR`. Otherwise `%LOCALAPPDATA%\pocket-tts-rs\<model>` on Windows, or `$XDG_CACHE_HOME/pocket-tts-rs/<model>` (or `~/.cache/pocket-tts-rs/<model>` without `XDG_CACHE_HOME`) elsewhere |
 
@@ -71,7 +90,8 @@ app downloads from the same list. Pocket TTS is by [Kyutai](https://kyutai.org).
   `../rust/src`, and owns the Markdown handling and chunking.
   `../android/docs/pure-rust-engine.md` explains why, and what was measured.
 - `crates/cli` is `pocket-speak`: stdin, playback through the default output
-  device, WAV output, `install`, and `models`.
+  device (reopened when lost), WAV output, `install`, `models`, and the
+  reader `serve` with its clients `say`, `stop`, `skip`, `status`, `quit`.
 - `crates/android` is the engine over JNI for the app. Its `pocket-bench` binary
   measures the engine without the app, on a phone over `adb` or on a Linux
   machine.
