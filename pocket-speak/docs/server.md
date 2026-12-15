@@ -222,7 +222,9 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
 - **Framing.** A pipe cannot be half-closed, so a Windows client puts the
   body's byte length in the header (`length=N`); the server reads that many
   bytes. Without `length` it still reads to the end of the stream, so the Unix
-  client is unchanged.
+  client is unchanged. A pipe has no read timeout, so the Windows client runs
+  its exchange on a thread and cancels it if no reply is in within 10 s, the
+  Unix client's timeout (2026-12-15; until then it could wait for good).
 - **`--on-error`** runs `cmd /C COMMAND` with the message in
   `%POCKET_SPEAK_ERROR%`, never on the command line, and no console window.
 - **`--log PATH`** (every platform) sends diagnostics to PATH, capped at
