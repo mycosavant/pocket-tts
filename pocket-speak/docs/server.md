@@ -209,9 +209,16 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
 - **Transport.** A named pipe, `\\.\pipe\pocket-speak-<16 hex>`, the hex
   from the SHA-256 of the `--socket` path, which keeps its other job: the lock
   file sits beside it. Default `%LOCALAPPDATA%\pocket-speak\run\server.sock`.
-  The pipe's DACL is `D:P(A;;GA;;;OW)` (its owner only), it rejects remote
+  The pipe is owned by and open only to the user the server runs as
+  (`O:SID D:P(A;;GA;;;SID)`, the SID from its token), it rejects remote
   clients, and the first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
-  Each client gets its own thread, since a pipe read has no timeout.
+  Each client gets its own thread, since a pipe read has no timeout. A client
+  opens the pipe at identification level (the server cannot impersonate it)
+  and talks only to a pipe its own user owns, so another user's pipe made
+  first under the name gets an error, not the text. *Until 2026-12-15 the
+  DACL was `D:P(A;;GA;;;OW)`: for an elevated server the owner is
+  Administrators, which shut that user's unelevated clients out; and clients
+  did not check whose pipe they had reached.*
 - **Framing.** A pipe cannot be half-closed, so a Windows client puts the
   body's byte length in the header (`length=N`); the server reads that many
   bytes. Without `length` it still reads to the end of the stream, so the Unix
