@@ -192,4 +192,67 @@ can refuse an ALSA open for a moment, so the first open now retries for 2 s.
   errors in the ~0.3 s before the stream is dropped (5.1 M in 2 s for the old
   binary). The count is printed once, but it is CPU spent.
 - `serve` is Unix-only (`#[cfg(unix)]`); the rest builds as before elsewhere,
-  but no Windows or macOS build was run.
+  but no Windows or macOS build was run. *This said so until 2026-12-12
+  (branch `feat/windows`): `serve` now runs on Windows over a named pipe; see
+  below.*
+
+## Windows (branch `feat/windows`, 2026-12-12)
+
+- **Transport.** A named pipe, `\\.\pipe\pocket-speak-<16 hex>`, the hex
+  from the SHA-256 of the `--socket` path, which keeps its other job: the lock
+  file sits beside it. Default `%LOCALAPPDATA%\pocket-speak\run\server.sock`.
+  The pipe's DACL is `D:P(A;;GA;;;OW)` (its owner only), it rejects remote
+  clients, and the first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+  Each client gets its own thread, since a pipe read has no timeout.
+- **Framing.** A pipe cannot be half-closed, so a Windows client puts the
+  body's byte length in the header (`length=N`); the server reads that many
+  bytes. Without `length` it still reads to the end of the stream, so the Unix
+  client is unchanged.
+- **`--on-error`** runs `cmd /C COMMAND` with the message in
+  `%POCKET_SPEAK_ERROR%`, never on the command line, and no console window.
+- **`--log PATH`** (every platform) sends diagnostics to PATH, capped at
+  64 KiB over the server's life: Windows has no `head -c` to put in the way.
+- **The lock file is opened without truncation**: on Windows, truncating a
+  file another process has locked fails, which would turn the race loser's
+  quiet exit into an error.
+- **`POCKET_SPEAK_OUTPUT=null`** plays to no device: a thread takes the
+  samples at real time and drops them. For testing everything around playback
+  where the speakers must stay quiet. `pocket-speak device` names the device a
+  read would use without opening it.
+- The wrapper, Stop hook and keys are PowerShell, in `windows/` (each script's
+  header says how it works); `windows/install.ps1` installs them.
+
+
+### What was run on Windows, 2026-12-12 (effatha, Windows 11, PowerShell 5.1)
+
+- **Build and tests** (RAN): `cargo build`, `cargo test` (30 pass, the pipe
+  test among them: a request with `length=`, eight clients at once, exit 3's
+  "no server" before the pipe exists) and `cargo clippy --all-targets`, clean.
+  On Linux the same 30 pass, clippy and `fmt --check` clean. The null-output
+  test was made to fail by draining 10 s per tick (it passed in 20 ms).
+- **Synthesis** (RAN): a WAV of two sentences, 3.28 s at 24 kHz, peak 21798,
+  in 0.76 s with the model copied from a Linux cache (SHA-256s matched).
+- **The kit, silently** (RAN, scratch install with `output=null`, in the
+  interactive session through a one-shot scheduled task): a read started the
+  reader and the state said `speaking`; `toggle` stopped it; the Stop hook
+  saved a reply with auto-speak off and queued its first paragraph with it
+  on; the same reply again was a duplicate; the transcript fallback saved its
+  text; the clipboard was read (and the user's clipboard put back); a read
+  with an unknown voice put the error in the state, in the capped log and
+  through `--on-error` to a note; the reader left after `idle_exit`, and a
+  client then exited 3. A reader started by a `powershell -File` that then
+  exited kept reading, and `restart` ended it. UTF-8 (`café`, an em dash)
+  came through the hook and stdin byte for byte.
+- **Keys** (RAN, `hotkeys.ps1 -SelfTest`): all five registered in the
+  interactive session, and each, delivered as a `WM_HOTKEY` to the listener's
+  own thread, mapped to the right `speak.ps1` command. No key was pressed.
+- **The Stop hook through Claude Code** (RAN): `claude -p` in a scratch
+  directory ran the hook and `claude-last.md` held the reply.
+
+### Not established on Windows
+
+- Anything heard: nothing was played to a device.
+- `selection` live: sending a copy key to the focused window would have hit
+  the maintainer's own window. Which apps take ctrl+insert is from memory.
+- A physical key press reaching the listener, and toasts being seen.
+- That the pipe refuses another local user: only the owner was tried.
