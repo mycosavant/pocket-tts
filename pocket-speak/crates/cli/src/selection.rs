@@ -40,7 +40,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    TreeScope_Subtree, UIA_TextPatternId,
+    TreeScope_Subtree, UIA_E_TIMEOUT, UIA_TextPatternId,
 };
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
@@ -222,10 +222,15 @@ impl Reader {
             let mut element = Some(focused);
             for _ in 0..4 {
                 let Some(current) = element else { break };
-                if let Some(found) = selection_of(&current) {
+                if let Some(found) = selection_of(&current)? {
                     return Ok(Some(found));
                 }
-                element = walker.GetParentElement(&current).ok();
+                element = match walker.GetParentElement(&current) {
+                    Ok(parent) => Some(parent),
+                    Err(e) if timed_out(&e) => return Err(e.to_string()),
+                    // The root (no parent), or one gone meanwhile.
+                    Err(_) => None,
+                };
             }
             crate::log(&format!(
                 "pocket-speak: the focused element ({name}) and its parents have no TextPattern"
@@ -253,7 +258,7 @@ impl Reader {
                 .map_err(|e| e.to_string())?;
             for i in 0..all.Length().unwrap_or(0) {
                 if let Ok(element) = all.GetElement(i)
-                    && let Some(found) = selection_of(&element)
+                    && let Some(found) = selection_of(&element)?
                     && !found.text.trim().is_empty()
                 {
                     return Ok(Some(found));
@@ -284,7 +289,7 @@ impl Reader {
             let mut first = None;
             for i in 0..all.Length().unwrap_or(0) {
                 if let Ok(element) = all.GetElement(i)
-                    && let Some(found) = selection_of(&element)
+                    && let Some(found) = selection_of(&element)?
                 {
                     if crate::actions::is_terminal(&found.how) {
                         return Ok(Some(found));
@@ -378,24 +383,38 @@ impl Reader {
     }
 }
 
-/// The selected text of `element`'s TextPattern, if it has one.
-unsafe fn selection_of(element: &IUIAutomationElement) -> Option<Found> {
+/// Whether a UI Automation call failed because the app did not answer in
+/// time (UIA_E_TIMEOUT), rather than for want of what was asked.
+fn timed_out(error: &windows::core::Error) -> bool {
+    error.code() == windows::core::HRESULT(UIA_E_TIMEOUT as i32)
+}
+
+/// The selected text of `element`'s TextPattern, if it has one. An app
+/// that does not answer whether it has one is an error, not "none" (which
+/// would send it the copy key); so is any failure reading the selection of
+/// a TextPattern it has.
+unsafe fn selection_of(element: &IUIAutomationElement) -> Result<Option<Found>, String> {
+    let error = |e: windows::core::Error| e.to_string();
     // SAFETY: COM calls on a live interface.
     unsafe {
-        let pattern = element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .ok()?;
-        let ranges = pattern.GetSelection().ok()?;
+        let pattern =
+            match element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                Ok(pattern) => pattern,
+                Err(e) if timed_out(&e) => return Err(e.to_string()),
+                // No TextPattern (a null answer), or an element gone meanwhile.
+                Err(_) => return Ok(None),
+            };
+        let ranges = pattern.GetSelection().map_err(error)?;
         let mut text = String::new();
-        for i in 0..ranges.Length().unwrap_or(0) {
-            if let Ok(range) = ranges.GetElement(i)
-                && let Ok(part) = range.GetText(-1)
-            {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&part.to_string());
+        for i in 0..ranges.Length().map_err(error)? {
+            let part = ranges
+                .GetElement(i)
+                .and_then(|range| range.GetText(-1))
+                .map_err(error)?;
+            if !text.is_empty() {
+                text.push('\n');
             }
+            text.push_str(&part.to_string());
         }
         let framework = element
             .CurrentFrameworkId()
@@ -405,10 +424,10 @@ unsafe fn selection_of(element: &IUIAutomationElement) -> Option<Found> {
             .CurrentClassName()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        Some(Found {
+        Ok(Some(Found {
             text,
             how: format!("uia {framework}/{class}"),
-        })
+        }))
     }
 }
 
