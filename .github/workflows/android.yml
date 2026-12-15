@@ -44,6 +44,22 @@ jobs:
       working-directory: pocket-speak
       run: cargo test --workspace
 
+  # The desk CLI on Windows: the tray, the pipe and the selection reader are
+  # cfg(windows) and compile nowhere else before a deploy.
+  desk-windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: pocket-speak
+    - name: Lints
+      working-directory: pocket-speak
+      run: cargo clippy -p pocket-speak --all-targets -- -D warnings
+    - name: Tests
+      working-directory: pocket-speak
+      run: cargo test -p pocket-speak
+
   # Every offered model on an arm64 CPU, the architecture of every phone this
   # app is meant for: the engine's tests against each, then its speed, the
   # numbers the default model is chosen from, and how well Whisper understands
